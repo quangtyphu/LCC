@@ -7,8 +7,11 @@ Chiến lược 1: 1) PRIORITY_USERS rồi acc tổng cược ngày cao nhất �
   (10k→10k–19.999đ, 20k→20k–29.999đ); mức <10k ưu tiên acc còn lại <10k sau cược;
   không khớp → random.
   Acc đầu bảng hết room vẫn đánh phiên bằng acc khác; daily >= cap-step → ngắt WS.
+  Mức không ai đặt đủ nguyên (số dư và room ngày): gán nick số dư cao nhất còn trống,
+  nick đó đặt phần mình kham được. Nick đã ghép mức khác không bị lấy lại.
 Chiến lược 2: acc cược ngày thấp → cao (bằng nhau: balance cao trước); mỗi acc một lệnh —
   trong mức còn lại duyệt to → nhỏ, khớp mức đầu tiên vừa cap + số dư; sang acc kế tiếp.
+  Mức còn dư không ai đủ nguyên: cùng luật số dư cao nhất, đặt phần kham được.
 Chiến lược 3: mỗi phiên 1 cặp — acc #1 vs #2 (số dư thấp→cao), cùng mức Tài/Xỉu (dồn tiền).
 """
 
@@ -60,6 +63,31 @@ def _balance_vnd(row: dict[str, Any]) -> float:
 
 def _daily_cap_vnd(acfg: dict) -> int:
     return int(acfg.get("daily_bet_cap_vnd") or 890_000)
+
+
+def _row_cap_vnd(row: dict[str, Any], cap_vnd: int) -> int:
+    """Cap hiệu lực theo nick (stamp `_effective_daily_cap`) hoặc fallback global."""
+    v = row.get("_effective_daily_cap")
+    if v is not None:
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            pass
+    return int(cap_vnd)
+
+
+def _stamp_effective_daily_caps(
+    cfg: dict, pool: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Gắn cap theo nick (deposit-raise phase) lên từng row trước khi gán cược."""
+    from xoso66_ws_pool import row_daily_bet_cap_vnd
+
+    out: list[dict[str, Any]] = []
+    for row in pool:
+        r = dict(row)
+        r["_effective_daily_cap"] = int(row_daily_bet_cap_vnd(r, cfg))
+        out.append(r)
+    return out
 
 
 def _max_bet_per_user_vnd(acfg: dict) -> int:
@@ -328,11 +356,15 @@ def _mark_daily_cap_if_exhausted(
     """
     Đủ cap → Đủ ngày (status only). Không đóng WS — việc5 Phiên mới/Resync đóng.
     Log status: [ACCOUNT] … → Đủ ngày.
+    Cap theo nick khi deposit-raise phase.
     """
-    limit = _daily_ws_limit(acfg)
+    from xoso66_ws_pool import bet_step_vnd, row_daily_bet_cap_vnd
+
+    step = int(acfg.get("bet_step_vnd") or bet_step_vnd(cfg) or 10_000)
     exhausted: list[dict[str, Any]] = []
     kept: list[dict[str, Any]] = []
     for row in pool:
+        limit = max(0, int(row_daily_bet_cap_vnd(row, cfg)) - step)
         if _daily_for_cap(row, daily) >= limit:
             exhausted.append(row)
         else:
@@ -457,7 +489,7 @@ def _find_largest_slot_user(
         amt_try = _largest_fitting_amount(
             _daily_for_cap(row, daily),
             all_amounts,
-            cap_vnd,
+            _row_cap_vnd(row, cap_vnd),
             balance_vnd=bal_try,
             remainder_vnd=min_remainder_vnd if check_balance else 0,
         )
@@ -520,7 +552,7 @@ def _row_fits_order(
     min_remainder_vnd: int,
 ) -> bool:
     if not _bet_fits_daily_cap(
-        _daily_for_cap(row, daily), amount_vnd, cap_vnd
+        _daily_for_cap(row, daily), amount_vnd, _row_cap_vnd(row, cap_vnd)
     ):
         return False
     if check_balance and not _balance_fits_bet(
@@ -541,12 +573,14 @@ def _assign_strategy_2(
     min_remainder_vnd: int = 0,
     match_mode: int = 1,
     priority_users: list[str] | None = None,
+    step_vnd: int = 10_000,
 ) -> tuple[list[BetSlot], str, str]:
     """
     PRIORITY_USERS: thử acc đó trước (theo thứ tự config).
     Phần còn lại: cược ngày thấp → cao (không random).
     Mỗi acc tối đa một lệnh/phiên: trong các mức còn lại, duyệt to → nhỏ, khớp mức đầu tiên
     vừa cap + số dư; acc không khớp mức nào thì bỏ qua, sang acc kế.
+    Mức không ai đặt đủ nguyên: nick số dư cao nhất còn trống đặt phần kham được.
     """
     remaining: list[tuple[int, str]] = [
         *((int(a), "tai") for a in amounts_tai),
@@ -591,11 +625,47 @@ def _assign_strategy_2(
             )
         )
 
+    partials: list[str] = []
     if remaining:
-        note = (
+        used = {s.account_id for s in slots}
+        still: list[tuple[int, str]] = []
+        for amount_vnd, side in sorted(remaining, key=lambda x: (-int(x[0]), x[1])):
+            row, place = _pick_highest_balance_partial(
+                pool,
+                used,
+                daily,
+                int(amount_vnd),
+                cap_vnd=cap_vnd,
+                step_vnd=step_vnd,
+                check_balance=check_balance,
+                min_remainder_vnd=min_remainder_vnd,
+            )
+            if row is None or place <= 0:
+                still.append((int(amount_vnd), side))
+                continue
+            aid = str(row["id"])
+            used.add(aid)
+            uname = str(row.get("username") or aid)
+            slots.append(
+                BetSlot(
+                    account_id=aid,
+                    username=uname,
+                    side=side,
+                    amount_vnd=int(place),
+                )
+            )
+            partials.append(f"{side} {int(amount_vnd):,} → {uname} đặt {int(place):,}")
+        remaining = still
+
+    notes: list[str] = []
+    if partials:
+        notes.append("gán phần kham được: " + "; ".join(partials))
+    if remaining:
+        notes.append(
             f"{_format_remaining_levels(remaining)} "
             f"— pool {len(pool)} acc, đã gán {len(slots)}; cap ngày {cap_vnd:,}"
         )
+        note = " | ".join(notes)
         if match_mode == 0 and slots:
             return slots, "", note
         return (
@@ -603,6 +673,8 @@ def _assign_strategy_2(
             f"hủy phiên — {note}",
             "",
         )
+    if notes:
+        return slots, "", " | ".join(notes)
     return slots, "", ""
 
 
@@ -621,7 +693,9 @@ def _candidates_for_order(
         aid = str(row["id"])
         if aid in used:
             continue
-        if not _bet_fits_daily_cap(_daily_for_cap(row, daily), amount_vnd, cap_vnd):
+        if not _bet_fits_daily_cap(
+            _daily_for_cap(row, daily), amount_vnd, _row_cap_vnd(row, cap_vnd)
+        ):
             continue
         if check_balance and not _balance_fits_bet(
             _balance_vnd(row), amount_vnd, min_remainder_vnd
@@ -629,6 +703,74 @@ def _candidates_for_order(
             continue
         out.append(row)
     return out
+
+
+def _affordable_stake_vnd(
+    row: dict[str, Any],
+    daily: dict[str, float],
+    stake_vnd: int,
+    *,
+    cap_vnd: int,
+    step_vnd: int,
+    check_balance: bool,
+    min_remainder_vnd: int,
+) -> int:
+    """Phần mức nick còn đặt được: min(mức, room ngày, số dư), làm tròn xuống bước cược."""
+    step = max(1, int(step_vnd))
+    cap_n = _row_cap_vnd(row, cap_vnd)
+    room = int(cap_n) - int(_daily_for_cap(row, daily)) - 1
+    if room < step:
+        return 0
+    room = (room // step) * step
+    bal = int(_balance_vnd(row))
+    if check_balance:
+        bal -= int(min_remainder_vnd)
+    bal_fit = (max(0, bal) // step) * step
+    place = min(int(stake_vnd), room, bal_fit)
+    place = (place // step) * step
+    if place < step:
+        return 0
+    if not _bet_fits_daily_cap(_daily_for_cap(row, daily), place, cap_n):
+        return 0
+    return int(place)
+
+
+def _pick_highest_balance_partial(
+    pool: list[dict[str, Any]],
+    used: set[str],
+    daily: dict[str, float],
+    stake_vnd: int,
+    *,
+    cap_vnd: int,
+    step_vnd: int,
+    check_balance: bool,
+    min_remainder_vnd: int,
+) -> tuple[dict[str, Any] | None, int]:
+    """Nick chưa ghép, số dư cao nhất, đặt được ít nhất một bước của mức này."""
+    best: dict[str, Any] | None = None
+    best_place = 0
+    best_key: tuple[float, str] | None = None
+    for row in pool:
+        aid = str(row["id"])
+        if aid in used:
+            continue
+        place = _affordable_stake_vnd(
+            row,
+            daily,
+            stake_vnd,
+            cap_vnd=cap_vnd,
+            step_vnd=step_vnd,
+            check_balance=check_balance,
+            min_remainder_vnd=min_remainder_vnd,
+        )
+        if place <= 0:
+            continue
+        key = (_balance_vnd(row), str(row.get("username") or aid))
+        if best_key is None or key > best_key:
+            best = row
+            best_place = place
+            best_key = key
+    return best, best_place
 
 
 def _pick_strat_side(
@@ -671,13 +813,16 @@ def _assign_orders_large_to_small(
     min_remainder_vnd: int = 0,
     match_mode: int = 1,
     priority_users: list[str] | None = None,
+    step_vnd: int = 10_000,
 ) -> tuple[list[BetSlot], str, str]:
     """
     Duyệt mức (amount, side) từ to → nhỏ; mỗi mức gán 1 acc chưa dùng.
     Strategy 1: PRIORITY_USERS trước; còn lại band 10k/20k, mức <10k, else random.
+    Không ai đủ nguyên: nick số dư cao nhất còn trống đặt phần kham được.
     """
     slots: list[BetSlot] = []
     skipped: list[tuple[int, str]] = []
+    partials: list[str] = []
     prio_set: set[str] = set(priority_users or [])
     prio_order: dict[str, int] = {u: i for i, u in enumerate(priority_users or [])}
     ordered = sorted(remaining, key=lambda x: (-int(x[0]), str(x[1])))
@@ -693,6 +838,32 @@ def _assign_orders_large_to_small(
             min_remainder_vnd=min_remainder_vnd,
         )
         if not candidates:
+            row, place = _pick_highest_balance_partial(
+                pool,
+                used,
+                daily,
+                amount_vnd,
+                cap_vnd=cap_vnd,
+                step_vnd=step_vnd,
+                check_balance=check_balance,
+                min_remainder_vnd=min_remainder_vnd,
+            )
+            if row is not None and place > 0:
+                aid = str(row["id"])
+                used.add(aid)
+                uname = str(row.get("username") or aid)
+                slots.append(
+                    BetSlot(
+                        account_id=aid,
+                        username=uname,
+                        side=side,
+                        amount_vnd=int(place),
+                    )
+                )
+                partials.append(
+                    f"{side} {amount_vnd:,} → {uname} đặt {int(place):,}"
+                )
+                continue
             if match_mode == 0:
                 skipped.append((amount_vnd, side))
                 continue
@@ -730,13 +901,18 @@ def _assign_orders_large_to_small(
                 amount_vnd=amount_vnd,
             )
         )
+    notes: list[str] = []
+    if partials:
+        notes.append("gán phần kham được: " + "; ".join(partials))
     if skipped:
-        note = (
+        notes.append(
             f"{_format_remaining_levels(skipped)} "
             f"— pool {len(pool)} acc, đã gán {len(slots)}; cap ngày {cap_vnd:,}"
         )
         if match_mode == 0:
-            return slots, "", note
+            return slots, "", " | ".join(notes)
+    if notes:
+        return slots, "", " | ".join(notes)
     return slots, "", ""
 
 
@@ -818,7 +994,7 @@ def _consolidate_pair_amount(
         return None
     for row in (row_a, row_b):
         if not ignore_daily_cap and not _bet_fits_daily_cap(
-            _daily_for_cap(row, daily), amount, cap_vnd
+            _daily_for_cap(row, daily), amount, _row_cap_vnd(row, cap_vnd)
         ):
             return None
         if not _balance_fits_bet(_balance_vnd(row), amount, 0):
@@ -1027,6 +1203,7 @@ def _assign_by_strategy(
     min_remainder_vnd: int = 0,
     match_mode: int = 1,
     priority_users: list[str] | None = None,
+    step_vnd: int = 10_000,
 ) -> tuple[list[BetSlot], str, str]:
     """
     Chiến lược 1 (full): 1) user cược ngày cao nhất đủ điều kiện → mức lớn nhất vừa;
@@ -1051,6 +1228,7 @@ def _assign_by_strategy(
             min_remainder_vnd=min_remainder_vnd,
             match_mode=match_mode,
             priority_users=priority_users,
+            step_vnd=step_vnd,
         )
 
     used: set[str] = set()
@@ -1134,6 +1312,7 @@ def _assign_by_strategy(
         min_remainder_vnd=min_remainder_vnd,
         match_mode=match_mode,
         priority_users=priority_users,
+        step_vnd=step_vnd,
     )
     if err:
         return [], err, ""
@@ -1204,6 +1383,7 @@ def assign_session_bets(
         if not pool:
             return [], "hủy phiên — không có acc trong pool WS", ""
 
+    pool = _stamp_effective_daily_caps(cfg, pool)
     daily = resolve_daily_bets(pool, acfg)
     if strategy != 3:
         pool = _mark_daily_cap_if_exhausted(cfg, pool, daily, acfg)
@@ -1259,6 +1439,7 @@ def assign_session_bets(
         min_remainder_vnd=remainder,
         match_mode=match_mode,
         priority_users=priority_users if priority_users else None,
+        step_vnd=step,
     )
     if err:
         return [], err, ""

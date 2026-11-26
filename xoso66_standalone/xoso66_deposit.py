@@ -92,9 +92,16 @@ BASE_URL = default_base_url()  # legacy; prefer resolve_base_url(session)
 DEPOSIT_ORDER_PATH = "/server/payment/depositorder"
 PAYMENT_ORDER_LIST_PATH = "/server/payment/paymentorderlist"
 QRPAY_BASE = os.environ.get("XOSO66_QRPAY_BASE", "https://pay.qrpay.quest").rstrip("/")
-# QRPay banking (235); TIMEPAY banking (220) — chỉnh deposit_channel_* trong xoso66_config.json
+# QRPay banking (235); TIMEPAY banking (220); TOPAY banking (280)
+# — chỉnh deposit_channel_* trong xoso66_config.json
 QRPAY_CHANNEL_ID = 235
 TIMEPAY_CHANNEL_ID = 220
+TOPAY_CHANNEL_ID = 280
+# 220 ↔ 280: nếu kênh cấu hình không có trên depositinfo thì dùng kênh còn lại
+DEPOSIT_CHANNEL_FALLBACKS: dict[int, int] = {
+    TIMEPAY_CHANNEL_ID: TOPAY_CHANNEL_ID,
+    TOPAY_CHANNEL_ID: TIMEPAY_CHANNEL_ID,
+}
 DEFAULT_DEPOSIT_CHANNEL_ID = TIMEPAY_CHANNEL_ID
 DEFAULT_DEPOSIT_CHANNEL_NAME = "TIMEPAY-nạp tiền bankking"
 DEFAULT_DEPOSIT_BANK_ID = 33
@@ -354,6 +361,43 @@ def _channel_display_name(ch: dict) -> str:
     return str(ch.get("name") or ch.get("title") or ch.get("channel_name") or "")
 
 
+def _persist_deposit_channel_switch(from_id: int, to_id: int, channel_name: str) -> None:
+    """Ghi deposit_channel_id/name vào config khi fallback 220↔280."""
+    try:
+        from xoso66_config_util import load_config, save_user_config_value
+
+        ad = load_config().get("auto_deposit")
+        if not isinstance(ad, dict):
+            ad = {}
+        try:
+            cur = int(ad.get("deposit_channel_id"))
+        except (TypeError, ValueError):
+            cur = None
+        if cur is not None and cur != int(from_id):
+            # Config đã đổi (vd. nick khác đã ghi) — không ghi đè ngược
+            return
+        name = (channel_name or "").strip()
+        ok_id = save_user_config_value(("auto_deposit", "deposit_channel_id"), int(to_id))
+        ok_name = True
+        if name:
+            ok_name = save_user_config_value(
+                ("auto_deposit", "deposit_channel_name"), name
+            )
+        if ok_id and ok_name:
+            print(
+                f"[CONFIG] deposit_channel_id {from_id} → {to_id}"
+                + (f" ({name})" if name else ""),
+                flush=True,
+            )
+        else:
+            print(
+                f"[CONFIG] Không ghi được deposit_channel_id {from_id} → {to_id}",
+                flush=True,
+            )
+    except Exception as e:
+        print(f"[CONFIG] Lỗi ghi deposit_channel fallback: {e}", flush=True)
+
+
 def merchant_from_deposit_info(
     info: dict,
     *,
@@ -370,10 +414,27 @@ def merchant_from_deposit_info(
         cid = int(channel_id)
         targets = [c for c in channels if int(c.get("id") or 0) == cid]
         if not targets:
-            names = [f"{c.get('id')}:{_channel_display_name(c)}" for c in channels[:8]]
-            raise ValueError(
-                f"Không tìm thấy channel_id={cid}. Có: {', '.join(names)}"
-            )
+            alt = DEPOSIT_CHANNEL_FALLBACKS.get(cid)
+            if alt is not None:
+                targets = [c for c in channels if int(c.get("id") or 0) == alt]
+                if targets:
+                    alt_name = _channel_display_name(targets[0])
+                    print(
+                        f"[DEPOSIT] channel_id={cid} không có — "
+                        f"chuyển sang {alt} ({alt_name})",
+                        flush=True,
+                    )
+                    _persist_deposit_channel_switch(cid, alt, alt_name)
+            if not targets:
+                names = [
+                    f"{c.get('id')}:{_channel_display_name(c)}" for c in channels[:8]
+                ]
+                hint = (
+                    f" (đã thử fallback {alt})" if alt is not None else ""
+                )
+                raise ValueError(
+                    f"Không tìm thấy channel_id={cid}{hint}. Có: {', '.join(names)}"
+                )
     elif name_contains:
         key = name_contains.strip().lower()
         targets = [c for c in channels if key in _channel_display_name(c).lower()]

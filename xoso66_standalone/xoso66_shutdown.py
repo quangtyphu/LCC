@@ -15,6 +15,11 @@ _lock = threading.Lock()
 
 def request_stop() -> None:
     _stop.set()
+
+
+def clear_stop() -> None:
+    """Hủy tín hiệu dừng (sau khi user chọn N khi xác nhận Ctrl+C)."""
+    _stop.clear()
     try:
         from xoso66_minigame_ws_worker import cancel_ws_pool_pending_work
 

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Lệnh nạp auto — SQLite (local order id; serial_no ghi sau khi Hoàn tất)."""
+"""Lệnh nạp auto — SQLite (local order id; serial_no ideally lúc tạo lệnh)."""
 
 from __future__ import annotations
 
@@ -99,6 +99,7 @@ def create_deposit_order_row(
     order_placed_at_ms: int = 0,
     qr_image_path: str = "",
     transfer_info: dict | None = None,
+    error_message: str = "",
 ) -> int:
     now = _now_iso()
     with db_conn() as conn:
@@ -109,7 +110,7 @@ def create_deposit_order_row(
                 site_status, site_status_formatted, qr_image_path, transfer_json,
                 third_party_tx_id, error_message, order_placed_at_ms,
                 created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, NULL, '', ?, ?, '', '', ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, NULL, '', ?, ?, '', ?, ?, ?, ?)
             """,
             (
                 str(account_id),
@@ -120,6 +121,7 @@ def create_deposit_order_row(
                 str(status),
                 str(qr_image_path or ""),
                 json.dumps(transfer_info or {}, ensure_ascii=False),
+                str(error_message or ""),
                 int(order_placed_at_ms or 0),
                 now,
                 now,
@@ -175,13 +177,19 @@ def mark_deposit_da_nap(order_id: int, *, at_ms: int | None = None, device_nap: 
         extra["device_nap"] = dev
     if int(row.get("da_nap_at_ms") or 0) > 0:
         update_deposit_order(int(order_id), status="Đã Nạp", **extra)
-        return
-    update_deposit_order(
-        int(order_id),
-        status="Đã Nạp",
-        da_nap_at_ms=int(at_ms if at_ms is not None else now_ms()),
-        **extra,
-    )
+    else:
+        update_deposit_order(
+            int(order_id),
+            status="Đã Nạp",
+            da_nap_at_ms=int(at_ms if at_ms is not None else now_ms()),
+            **extra,
+        )
+    try:
+        from xoso66_payment_history_db import invalidate_deposit_day_cache
+
+        invalidate_deposit_day_cache()
+    except Exception:
+        pass
 
 
 def finalize_deposit_success(
@@ -214,6 +222,12 @@ def finalize_deposit_success(
     if duration > 0:
         fields["confirm_duration_sec"] = duration
     update_deposit_order(int(order_id), **fields)
+    try:
+        from xoso66_payment_history_db import invalidate_deposit_day_cache
+
+        invalidate_deposit_day_cache()
+    except Exception:
+        pass
     return duration
 
 
@@ -311,13 +325,55 @@ def has_pending_deposit(account_id: str, *, max_age_sec: int = 900) -> bool:
 # Lệnh còn đang xử lý — chưa kết luận thành công/thất bại.
 _DEPOSIT_PENDING_STATUSES = frozenset({
     "Chờ Nạp",
+    "Đã tạo đơn",
     "Chờ bên thứ 3",
     "Đã Nạp",
     "Đang Nạp",
 })
 DEPOSIT_SUCCESS_STATUS = "Thành Công"
+DEPOSIT_FAIL_STATUS = "Thất Bại"
+DEPOSIT_ORDER_TERMINAL_STATUSES = frozenset({
+    DEPOSIT_SUCCESS_STATUS,
+    DEPOSIT_FAIL_STATUS,
+    "Huỷ",
+    "Hủy",
+})
+# Đếm vào nạp-ngày hiệu lực (tránh nạp trùng play_min khi payment_orders còn lag).
+_DEPOSIT_TODAY_CREDIT_STATUSES = frozenset({
+    DEPOSIT_SUCCESS_STATUS,
+    "Đã Nạp",
+})
 # Đã có N lệnh thất bại liên tục → khoá trước khi lấy thêm (tránh lần 3 bị game khoá).
 CONSECUTIVE_DEPOSIT_FAIL_LOCK = 2
+
+
+def local_auto_deposit_today_vnd(account_id: str) -> float:
+    """
+    Tổng amount lệnh nạp auto hôm nay VN (Đã Nạp / Thành Công).
+    Dùng bù khi payment_orders (lịch sử game) chưa kịp sync sau poll Hoàn tất.
+    """
+    aid = str(account_id or "").strip()
+    if not aid:
+        return 0.0
+    from xoso66_time_util import today_vn_str, vn_day_bounds_ms
+
+    start_ms, end_ms = vn_day_bounds_ms(today_vn_str())
+    init_deposit_orders_table()
+    placeholders = ",".join("?" for _ in _DEPOSIT_TODAY_CREDIT_STATUSES)
+    params: list[Any] = [aid, *sorted(_DEPOSIT_TODAY_CREDIT_STATUSES), start_ms, end_ms]
+    with db_conn() as conn:
+        row = conn.execute(
+            f"""
+            SELECT COALESCE(SUM(amount), 0) AS total
+            FROM deposit_orders
+            WHERE account_id = ?
+              AND status IN ({placeholders})
+              AND order_placed_at_ms >= ?
+              AND order_placed_at_ms <= ?
+            """,
+            params,
+        ).fetchone()
+    return float((row["total"] if row else 0) or 0)
 
 
 def consecutive_deposit_failures(account_id: str, *, limit: int = 30) -> int:

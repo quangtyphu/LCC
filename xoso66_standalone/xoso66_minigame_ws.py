@@ -1204,6 +1204,25 @@ def _maybe_sync_withdraw_before_ws(session: dict, account_id: str, username: str
         print(f"[WS-WD] [{username}] sync rút lỗi: {e}", flush=True)
 
 
+def _maybe_sync_deposit_after_ws(session: dict, account_id: str, username: str) -> None:
+    """HTTP paymentorderlist nạp → payment_orders + finalize Đã Nạp (sau WS connect)."""
+    try:
+        from xoso66_deposit_tracking import maybe_sync_deposit_history_on_ws_open
+
+        rep = maybe_sync_deposit_history_on_ws_open(session, account_id)
+        if rep and not rep.get("ok"):
+            err = str(rep.get("error") or "?")
+            print(f"[WS-DEP] [{username}] bỏ qua sync nạp: {err}", flush=True)
+    except Exception as e:
+        print(f"[WS-DEP] [{username}] sync nạp lỗi: {e}", flush=True)
+
+
+def _maybe_sync_payments_after_ws(session: dict, account_id: str, username: str) -> None:
+    """Sau WS live: sync rút + nạp (không sót lệnh site → lợi nhuận)."""
+    _maybe_sync_withdraw_before_ws(session, account_id, username)
+    _maybe_sync_deposit_after_ws(session, account_id, username)
+
+
 async def _run_vip_check_after_ws_if_configured(
     account_id: str,
     username: str,
@@ -2354,15 +2373,15 @@ async def listen_minigame_ws(
                     _schedule_vip_after_ws_connect(
                         aid, username, game_watch=game_watch
                     )
-                    # Sync rút sau connect — không chặn handshake hàng loạt.
+                    # Sync rút+nạp sau connect — không chặn handshake hàng loạt.
                     asyncio.create_task(
                         asyncio.to_thread(
-                            _maybe_sync_withdraw_before_ws,
+                            _maybe_sync_payments_after_ws,
                             session,
                             aid,
                             username,
                         ),
-                        name=f"ws-wd-{aid}",
+                        name=f"ws-pay-{aid}",
                     )
                 else:
                     print(

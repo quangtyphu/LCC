@@ -29,9 +29,17 @@ Chỉnh trong JSON:
   auto_bet.bet_step_vnd
   auto_bet.max_bet_per_user_vnd  (mỗi acc tối đa một lệnh; 0 = không giới hạn)
   auto_bet.daily_bet_cap_vnd  (895000 ≈ điểm danh; 2695000 ≈ Cửa 1 mini game — chỉ dừng cược/Đủ ngày; claim khi chuyển Đủ ngày, nâng cap không reclaim)
-  auto_bet.daily_bet_cap_raise_enabled  (true = hết room cap → nâng daily_bet_cap_vnd; false = chuyển assign_strategy=2, không nâng cap)
-  auto_bet.daily_bet_cap_raise_vnd  (mốc nâng khi raise_enabled=true; mặc định 2695000; không đổi assign_strategy)
-  daily_bet_cap_reset  (00:05 VN → ghi daily_bet_cap_vnd, min_jackpot_vnd, side_total_low_vnd, auto_bet.enabled)
+  auto_bet.daily_bet_cap_raise_enabled  (hết nick / thiếu nick mở WS → strategy 2; true = thêm nâng 2695k + jackpot khi hết phase 1005k đám nạp≥min; sau raise còn room → strategy 1, vẫn hết → giữ 2)
+  auto_bet.daily_bet_cap_raise_vnd  (mốc nâng khi raise_enabled=true; mặc định 2695000; không đổi assign_strategy; mở WS chỉ nick DB vip_level ≥ VIP4)
+  auto_bet.daily_bet_cap_raise_min_jackpot_vnd / daily_bet_cap_raise_jackpot_side_step_vnd / daily_bet_cap_raise_side_total_low_vnd  (ghi kèm khi raise 2695k; mặc định 4 tỷ / 400tr / 100k)
+  auto_bet.daily_bet_cap_deposit_raise_enabled  (true = ưu tiên nâng cap lên deposit_raise_vnd trước raise 2695k; chỉ nick nạp ngày ≥ min_deposit được cược tiếp)
+  auto_bet.daily_bet_cap_deposit_raise_vnd  (mốc trung gian; mặc định 1005000 — cần hết room mọi acc ở mốc điểm danh mới raise; mở WS chỉ nick DB vip_level ≥ VIP4)
+  auto_bet.daily_bet_cap_deposit_raise_min_deposit_vnd  (ngưỡng chọn nick chơi mốc 1005k; VD 200k — vẫn đủ room 1005 nhưng phải nạp thêm tới play_min trước Đang Chơi)
+  auto_bet.daily_bet_cap_deposit_raise_play_min_deposit_vnd  (sàn nạp trước Đang Chơi; mặc định 300000 — nạp phần thiếu play_min − nạp_ngày)
+  daily_bet_cap_reset  (00:02 VN → ghi daily_bet_cap_vnd, min_jackpot_vnd, jackpot_side_step_vnd, side_total_low_vnd, max_bet_per_user_vnd, assign_strategy, auto_bet.enabled)
+  daily_bet_cap_reset.jackpot_side_step_vnd  (mặc định 300000000 — kéo về sau raise 2695k)
+  daily_bet_cap_reset.max_bet_per_user_vnd  (mặc định 50000 — kéo auto_bet.max_bet_per_user_vnd về mốc này)
+  daily_bet_cap_reset.assign_strategy  (mặc định 1 — kéo về sau khi trong ngày đã switch 2/3)
   daily_bet_cap_reset.auto_bet_enabled  (true = reset cũng bật auto_bet.enabled; mặc định true)
   auto_bet.assign_strategy  (1, 2 hoặc 3 — STRATEGY_LABELS; 3 = 2 acc chênh số dư nhỏ nhất, cùng mức Tài/Xỉu)
   auto_bet.assign_match_mode  (0 = cược phần gán được, không cân Tài/Xỉu; 1 = khớp hết mức + cân tổng 2 bên)
@@ -163,20 +171,44 @@ USER_CONFIG_PATHS: tuple[tuple[str, ...], ...] = (
     ("auto_bet", "daily_bet_cap_vnd"),
     ("auto_bet", "daily_bet_cap_raise_enabled"),
     ("auto_bet", "daily_bet_cap_raise_vnd"),
+    ("auto_bet", "daily_bet_cap_raise_min_jackpot_vnd"),
+    ("auto_bet", "daily_bet_cap_raise_jackpot_side_step_vnd"),
+    ("auto_bet", "daily_bet_cap_raise_side_total_low_vnd"),
+    ("auto_bet", "daily_bet_cap_deposit_raise_enabled"),
+    ("auto_bet", "daily_bet_cap_deposit_raise_vnd"),
+    ("auto_bet", "daily_bet_cap_deposit_raise_min_deposit_vnd"),
+    ("auto_bet", "daily_bet_cap_deposit_raise_play_min_deposit_vnd"),
     ("daily_bet_cap_reset", "enabled"),
     ("daily_bet_cap_reset", "hour"),
     ("daily_bet_cap_reset", "minute"),
     ("daily_bet_cap_reset", "value_vnd"),
     ("daily_bet_cap_reset", "min_jackpot_vnd"),
+    ("daily_bet_cap_reset", "jackpot_side_step_vnd"),
     ("daily_bet_cap_reset", "side_total_low_vnd"),
+    ("daily_bet_cap_reset", "max_bet_per_user_vnd"),
+    ("daily_bet_cap_reset", "assign_strategy"),
     ("daily_bet_cap_reset", "auto_bet_enabled"),
+    ("auto_red_packet", "enabled"),
+    ("auto_red_packet", "hour"),
+    ("auto_red_packet", "minute"),
+    ("auto_red_packet", "parallel"),
+    ("auto_red_packet", "http_first"),
+    ("auto_red_packet", "worker_tick_sec"),
+    ("auto_red_packet", "claim_retry_max"),
+    ("auto_red_packet", "claim_retry_delay_sec"),
     ("auto_chat_lixi", "enabled"),
     ("auto_chat_lixi", "minute"),
     ("auto_chat_lixi", "retry_through_minute"),
+    ("auto_chat_lixi", "hours_start"),
+    ("auto_chat_lixi", "hours_end"),
     ("auto_chat_lixi", "parallel"),
     ("auto_chat_lixi", "max_fail_streak"),
     ("auto_chat_lixi", "worker_tick_sec"),
     ("auto_chat_lixi", "profile"),
+    ("auto_chat_lixi", "code_1030_retry_max"),
+    ("auto_chat_lixi", "code_1030_retry_delay_sec"),
+    ("auto_chat_lixi", "min_deposit_yesterday_vnd"),
+    ("auto_chat_lixi", "min_bet_yesterday_vnd"),
     ("auto_bet", "assign_strategy"),
     ("auto_bet", "assign_match_mode"),
     ("auto_bet", "bet_place_after_sec"),
@@ -296,7 +328,7 @@ HARDCODED_CONFIG: dict[str, Any] = {
         "poll_interval_sec": 10,
         "poll_max_attempts": 100,
         "deposit_list_limit": 10,
-        "queue_interval_sec": 0,
+        "queue_interval_sec": 10,
         "cache_ttl_sec": 900,
     },
     "game_worker_enabled": True,
@@ -343,6 +375,10 @@ HARDCODED_CONFIG: dict[str, Any] = {
         "withdraw_sync_list_limit": 10,
         "withdraw_sync_days": 7,
         "withdraw_sync_on_ws_cooldown_sec": 120,
+        # Sync nạp khi WS connect — bù payment_orders sót + finalize «Đã Nạp».
+        "deposit_sync_on_ws_open": True,
+        "deposit_sync_list_limit": 10,
+        "deposit_sync_on_ws_cooldown_sec": 120,
     },
     "device_balance": {
         "banking_api_url": "http://127.0.0.1:8888",
@@ -360,22 +396,34 @@ HARDCODED_CONFIG: dict[str, Any] = {
         "claim_retry_delay_sec": 5,
     },
     # Lì xì phòng chat (không liên quan 21h) — bao thường rơi :02 VN.
+    # Chỉ 11–21h VN (9 khung); 22h–10h sáng hôm sau không có lì xì chat.
     "auto_chat_lixi": {
         "enabled": False,
         "minute": 2,
         "retry_through_minute": 4,
+        "hours_start": 11,
+        "hours_end": 21,
         "parallel": 5,
         "max_fail_streak": 5,
-        "worker_tick_sec": 15,
+        "worker_tick_sec": 10,
         "profile": "android_app",
+        "code_1030_retry_max": 3,
+        "code_1030_retry_delay_sec": 15,
+        # Chỉ nhận nick: nạp hôm qua ≥ 300k và cược hôm qua ≥ 1tr.
+        # Danh sách tính 1 lần/ngày VN, 9 khung giờ chỉ lôi cache.
+        "min_deposit_yesterday_vnd": 300_000,
+        "min_bet_yesterday_vnd": 1_000_000,
     },
     "daily_bet_cap_reset": {
         "enabled": True,
         "hour": 0,
-        "minute": 5,
+        "minute": 2,
         "value_vnd": 895_000,
         "min_jackpot_vnd": 2_000_000_000,
+        "jackpot_side_step_vnd": 300_000_000,
         "side_total_low_vnd": 50_000,
+        "max_bet_per_user_vnd": 50_000,
+        "assign_strategy": 1,
         "auto_bet_enabled": True,
         "worker_tick_sec": 30,
     },
@@ -433,6 +481,13 @@ HARDCODED_CONFIG: dict[str, Any] = {
         "daily_bet_cap_vnd": 892_000,
         "daily_bet_cap_raise_enabled": True,
         "daily_bet_cap_raise_vnd": 2_695_000,
+        "daily_bet_cap_raise_min_jackpot_vnd": 4_000_000_000,
+        "daily_bet_cap_raise_jackpot_side_step_vnd": 400_000_000,
+        "daily_bet_cap_raise_side_total_low_vnd": 100_000,
+        "daily_bet_cap_deposit_raise_enabled": False,
+        "daily_bet_cap_deposit_raise_vnd": 1_005_000,
+        "daily_bet_cap_deposit_raise_min_deposit_vnd": 300_000,
+        "daily_bet_cap_deposit_raise_play_min_deposit_vnd": 300_000,
         "check_balance": True,
         "assign_ws_pool_only": True,
         "assign_bets_enabled": True,

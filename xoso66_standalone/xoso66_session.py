@@ -18,6 +18,7 @@ Dùng:
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 import re
@@ -101,7 +102,26 @@ CF475_CHROME_UI_ENABLED = os.environ.get("XOSO66_CF475_CHROME_UI", "1").strip().
 CF475_CHROME_UI_TIMEOUT_SEC = int(
     os.environ.get("XOSO66_CF475_CHROME_UI_TIMEOUT_SEC", "180")
 )
+# getBalance fail / mất session → Chrome UI (cùng file). Tắt: XOSO66_DEAD_SESSION_CHROME_UI=0
+DEAD_SESSION_CHROME_UI_ENABLED = os.environ.get(
+    "XOSO66_DEAD_SESSION_CHROME_UI", "1"
+).strip().lower() in ("1", "true", "yes")
+DEAD_SESSION_CHROME_UI_TIMEOUT_SEC = int(
+    os.environ.get(
+        "XOSO66_DEAD_SESSION_CHROME_UI_TIMEOUT_SEC",
+        str(CF475_CHROME_UI_TIMEOUT_SEC),
+    )
+)
+# Tránh mở Chrome mỗi lần WS bù (mỗi ~30s) khi login fail.
+DEAD_SESSION_CHROME_UI_COOLDOWN_SEC = int(
+    os.environ.get("XOSO66_DEAD_SESSION_CHROME_UI_COOLDOWN_SEC", "300")
+)
 _CHROME_UI_RECOVER_LOCK = threading.Lock()
+# 1 luồng riêng cho UIA/COM — không chạy trên random reconcile worker.
+_CHROME_UI_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+    max_workers=1, thread_name_prefix="chrome-ui"
+)
+_CHROME_UI_DEAD_LAST: dict[str, float] = {}
 _LOGIN_ATTEMPT_LAST: dict[str, float] = {}
 _LOGIN_BLOCKED_UNTIL: dict[str, float] = {}
 _LOGIN_ATTEMPT_LOCK = threading.Lock()
@@ -114,6 +134,24 @@ class LoginBlockedError(RuntimeError):
     def __init__(self, message: str = "", *, remaining_sec: float = 0) -> None:
         super().__init__(message)
         self.remaining_sec = remaining_sec
+
+
+class CfClearanceWithoutHeadersError(RuntimeError):
+    """Playwright có cf_clearance nhưng không bắt được cf-auth-token.
+
+    Login HTTP không đi tiếp được — phải login lại Chrome UI
+    (xoso66_chrome_manual_login). Ném ra ngoài login gate rồi mới mở Chrome.
+    """
+
+    def __init__(self, report: dict | None = None) -> None:
+        self.report = report if isinstance(report, dict) else {}
+        super().__init__(cf_clearance_without_headers_message(self.report))
+
+
+# Acc vừa gặp clearance-không-header: đừng mở Playwright lại mỗi poll 60s.
+_CF_HEADER_GAP_UNTIL: dict[str, float] = {}
+# Report Playwright vừa fail (clearance, không header) — login khỏi chạy lại.
+_CF_HEADER_GAP_REPORT: dict[str, dict] = {}
 
 
 def _login_cooldown_remaining(account_id: str) -> float:
@@ -155,6 +193,146 @@ def _mark_login_blocked(account_id: str, *, sec: int | None = None) -> float:
         _LOGIN_ATTEMPT_LAST[key] = time.time()
         rem = max(0.0, _LOGIN_BLOCKED_UNTIL[key] - time.time())
     return rem
+
+
+def cf_clearance_without_headers_message(report: dict | None = None) -> str:
+    """Thông báo khi auto CF có cookie clearance nhưng thiếu cf-auth-token."""
+    detail = f" Chi tiết: {report}." if report else ""
+    return (
+        "Không vượt được Cloudflare tự động "
+        "(có cf_clearance, thiếu cf-auth-token)."
+        f"{detail} Cần login lại Chrome UI (xoso66_chrome_manual_login)"
+    )
+
+
+def _playwright_clearance_without_headers(report: dict | None) -> bool:
+    """True khi Playwright chạy được, có cf_clearance, không có cf-auth-token."""
+    if not isinstance(report, dict) or report.get("ok") or report.get("rate_limited"):
+        return False
+    steps = report.get("steps")
+    if not isinstance(steps, list):
+        return False
+    for step in steps:
+        if not isinstance(step, dict) or step.get("method") != "playwright":
+            continue
+        if step.get("rate_limited"):
+            continue
+        if step.get("has_clearance") and not step.get("has_cf_headers"):
+            return True
+    return False
+
+
+def _cf_auto_fail_message(report: dict) -> str:
+    steps = report.get("steps") if isinstance(report, dict) else None
+    ran_pw = False
+    pw_missing = False
+    if isinstance(steps, list):
+        for step in steps:
+            if not isinstance(step, dict) or step.get("method") != "playwright":
+                continue
+            ran_pw = True
+            if "pip install playwright" in str(step.get("error") or ""):
+                pw_missing = True
+    hint = ""
+    if pw_missing or not ran_pw:
+        hint = " Chạy: pip install playwright && playwright install chromium"
+    return f"Không vượt được Cloudflare tự động. Chi tiết: {report}.{hint}"
+
+
+def _cf_header_gap_remaining(account_id: str) -> float:
+    key = str(account_id or "").strip()
+    if not key:
+        return 0.0
+    with _LOGIN_ATTEMPT_LOCK:
+        until = _CF_HEADER_GAP_UNTIL.get(key, 0.0)
+    return max(0.0, until - time.time())
+
+
+def _mark_cf_header_gap(account_id: str) -> None:
+    key = str(account_id or "").strip()
+    if not key:
+        return
+    until = time.time() + float(DEAD_SESSION_CHROME_UI_COOLDOWN_SEC)
+    with _LOGIN_ATTEMPT_LOCK:
+        prev = _CF_HEADER_GAP_UNTIL.get(key, 0.0)
+        _CF_HEADER_GAP_UNTIL[key] = max(prev, until)
+
+
+def _stash_cf_header_gap_report(account_id: str, report: dict) -> None:
+    key = str(account_id or "").strip()
+    if not key or not isinstance(report, dict):
+        return
+    with _LOGIN_ATTEMPT_LOCK:
+        _CF_HEADER_GAP_REPORT[key] = report
+
+
+def _take_cf_header_gap_report(account_id: str) -> dict | None:
+    key = str(account_id or "").strip()
+    if not key:
+        return None
+    with _LOGIN_ATTEMPT_LOCK:
+        report = _CF_HEADER_GAP_REPORT.pop(key, None)
+    return report if isinstance(report, dict) else None
+
+
+def _clear_cf_header_gap(account_id: str) -> None:
+    key = str(account_id or "").strip()
+    if not key:
+        return
+    with _LOGIN_ATTEMPT_LOCK:
+        _CF_HEADER_GAP_UNTIL.pop(key, None)
+        _CF_HEADER_GAP_REPORT.pop(key, None)
+
+
+def _raise_cf_header_gap(account_id: str) -> None:
+    rem = _cf_header_gap_remaining(account_id)
+    raise ValueError(
+        "Không vượt được Cloudflare tự động "
+        "(có cf_clearance, thiếu cf-auth-token) — "
+        f"Chrome UI cooldown ~{int(rem)}s (xoso66_chrome_manual_login)"
+    )
+
+
+def _recover_cf_headers_via_chrome_ui(session: dict, account_id: str) -> dict:
+    """
+    Auto CF có clearance nhưng không có cf-auth-token.
+    Login lại đúng đường xoso66_chrome_manual_login (Chrome UI).
+    """
+    aid = str(account_id or _account_id_from_session(session) or "").strip()
+    if aid and _cf_header_gap_remaining(aid) > 0:
+        _raise_cf_header_gap(aid)
+    if aid:
+        _mark_cf_header_gap(aid)
+    if not aid or not DEAD_SESSION_CHROME_UI_ENABLED:
+        raise ValueError(
+            cf_clearance_without_headers_message()
+            + " — Chrome UI tắt (XOSO66_DEAD_SESSION_CHROME_UI=0)"
+        )
+    cool = _chrome_ui_dead_cooldown_remaining(aid)
+    if cool > 0:
+        raise ValueError(
+            "Không vượt được Cloudflare tự động "
+            "(có cf_clearance, thiếu cf-auth-token) — "
+            f"Chrome UI cooldown ~{int(cool)}s (xoso66_chrome_manual_login)"
+        )
+    _mark_chrome_ui_dead_attempt(aid)
+    recovered = _run_chrome_ui_login(
+        session,
+        aid,
+        reason=(
+            "CF có cf_clearance nhưng thiếu cf-auth-token — "
+            "login lại Chrome UI (xoso66_chrome_manual_login)"
+        ),
+        timeout_sec=DEAD_SESSION_CHROME_UI_TIMEOUT_SEC,
+    )
+    if recovered is None:
+        raise ValueError(
+            "Không vượt được Cloudflare tự động "
+            "(có cf_clearance, thiếu cf-auth-token) — "
+            "Chrome UI login thất bại (xoso66_chrome_manual_login)"
+        )
+    _clear_cf_header_gap(aid)
+    return recovered
 
 
 def _clear_login_blocked(account_id: str) -> None:
@@ -209,46 +387,98 @@ def _mark_account_loi_http_475(
     _mark_login_blocked(aid, sec=LOGIN_CF_BACKOFF_SEC)
 
 
-def _try_recover_login_cf_475_via_chrome_ui(
-    session: dict, account_id: str = "", *, status: int = 475
+def _chrome_ui_dead_cooldown_remaining(account_id: str) -> float:
+    key = str(account_id or "").strip()
+    if not key:
+        return 0.0
+    with _LOGIN_ATTEMPT_LOCK:
+        last = _CHROME_UI_DEAD_LAST.get(key, 0.0)
+    return max(0.0, DEAD_SESSION_CHROME_UI_COOLDOWN_SEC - (time.time() - last))
+
+
+def _mark_chrome_ui_dead_attempt(account_id: str) -> None:
+    key = str(account_id or "").strip()
+    if not key:
+        return
+    with _LOGIN_ATTEMPT_LOCK:
+        _CHROME_UI_DEAD_LAST[key] = time.time()
+
+
+def _run_chrome_ui_login(
+    session: dict,
+    account_id: str,
+    *,
+    reason: str,
+    timeout_sec: int,
 ) -> dict | None:
     """
-    Đánh Lỗi rồi thử login qua Chrome UI (giống xoso66_chrome_manual_login.py).
-    Trả dict login OK hoặc None.
+    Gọi login Chrome UI (xoso66_chrome_manual_login / extension).
+    Trả dict login OK hoặc None. Không đánh Lỗi.
     """
     from xoso66_accounts_db import username_for_log
 
     aid = str(account_id or _account_id_from_session(session) or "").strip()
     if not aid:
         return None
-    _mark_account_loi_http_475(session, aid, status=status)
-    if not CF475_CHROME_UI_ENABLED:
-        return None
     u = username_for_log(aid, session)
+    wall = max(30, int(timeout_sec))
     print(
-        f"[LOGIN] {u}: HTTP {status} CF — thử Chrome UI login "
-        f"(timeout={CF475_CHROME_UI_TIMEOUT_SEC}s)…",
+        f"[LOGIN] {u}: {reason} — thử Chrome UI login "
+        f"(timeout={wall}s)…",
         flush=True,
     )
     try:
         from xoso66_chrome_ext_login import login_account_via_extension
 
         with _CHROME_UI_RECOVER_LOCK:
-            out = login_account_via_extension(
-                aid, timeout_sec=CF475_CHROME_UI_TIMEOUT_SEC
+            fut = _CHROME_UI_EXECUTOR.submit(
+                login_account_via_extension, aid, timeout_sec=wall
             )
+            try:
+                out = fut.result(timeout=wall + 15)
+            except concurrent.futures.TimeoutError:
+                print(
+                    f"[LOGIN] {u}: Chrome UI login wall-timeout {wall + 15}s "
+                    f"— hủy chờ, đóng Chrome nếu còn",
+                    flush=True,
+                )
+                try:
+                    from pathlib import Path as _Path
+
+                    from xoso66_accounts_db import get_account
+                    from xoso66_chrome_profile import terminate_chrome_profile
+                    from xoso66_cms_chrome import resolve_cms_chrome_by_device
+
+                    row = get_account(aid) or {}
+                    device = str(row.get("device") or "").strip()
+                    if device:
+                        cms = resolve_cms_chrome_by_device(device) or {}
+                        profile = str(cms.get("profile_dir") or "").strip()
+                        if profile:
+                            terminate_chrome_profile(_Path(profile))
+                except Exception as clean_exc:
+                    print(
+                        f"[LOGIN] {u}: cleanup Chrome sau timeout — {clean_exc}",
+                        flush=True,
+                    )
+                return None
     except Exception as exc:
         print(f"[LOGIN] {u}: Chrome UI login exception — {exc}", flush=True)
         return None
-    if not out.get("ok"):
-        err = out.get("msg") or out.get("error") or out
+    if not isinstance(out, dict) or not out.get("ok"):
+        err = (out or {}).get("msg") or (out or {}).get("error") or out
         print(f"[LOGIN] {u}: Chrome UI login fail — {err}", flush=True)
         return None
     fresh = load_sessions().get(aid) or {}
     if fresh:
         apply_session_merge(session, fresh)
-    bootstrap_prelogin(session)
+    try:
+        bootstrap_prelogin(session)
+    except Exception:
+        pass
     _clear_login_blocked(aid)
+    _mark_session_logged_in(session)
+    _mark_login_attempt(aid)
     print(
         f"[LOGIN] {u}: Chrome UI login OK — balance={out.get('balance')} "
         f"status={out.get('status')}",
@@ -264,6 +494,68 @@ def _try_recover_login_cf_475_via_chrome_ui(
         "user_info": user_data,
         "login_raw": {"code": 1, "msg": "chrome_ui_login", "method": out.get("method")},
     }
+
+
+def _try_recover_login_cf_475_via_chrome_ui(
+    session: dict, account_id: str = "", *, status: int = 475
+) -> dict | None:
+    """
+    Đánh Lỗi rồi thử login qua Chrome UI (giống xoso66_chrome_manual_login.py).
+    Trả dict login OK hoặc None.
+    """
+    aid = str(account_id or _account_id_from_session(session) or "").strip()
+    if not aid:
+        return None
+    _mark_account_loi_http_475(session, aid, status=status)
+    if not CF475_CHROME_UI_ENABLED:
+        return None
+    return _run_chrome_ui_login(
+        session,
+        aid,
+        reason=f"HTTP {status} CF",
+        timeout_sec=CF475_CHROME_UI_TIMEOUT_SEC,
+    )
+
+
+def _try_recover_dead_session_via_chrome_ui(
+    session: dict,
+    account_id: str = "",
+    *,
+    reason: str = "getBalance fail / mất session",
+) -> bool:
+    """
+    Session chết (không getBalance) → login Chrome UI.
+    Tôn trọng cooldown riêng để WS bù mỗi phiên không spam Chrome.
+    True nếu login OK và session đã merge.
+    """
+    aid = str(account_id or _account_id_from_session(session) or "").strip()
+    if not aid or not DEAD_SESSION_CHROME_UI_ENABLED:
+        return False
+    cool = _chrome_ui_dead_cooldown_remaining(aid)
+    if cool > 0:
+        from xoso66_accounts_db import username_for_log
+
+        print(
+            f"[LOGIN] {username_for_log(aid, session)}: bỏ Chrome UI "
+            f"({reason}) — cooldown ~{int(cool)}s",
+            flush=True,
+        )
+        return False
+    _mark_chrome_ui_dead_attempt(aid)
+    recovered = _run_chrome_ui_login(
+        session,
+        aid,
+        reason=reason,
+        timeout_sec=DEAD_SESSION_CHROME_UI_TIMEOUT_SEC,
+    )
+    if recovered is None:
+        return False
+    apply_session_merge(session, recovered)
+    try:
+        persist_session(aid, session)
+    except Exception:
+        pass
+    return True
 
 
 def _handle_login_cf_block(
@@ -1150,6 +1442,7 @@ def login_account(session: dict) -> dict:
         )
 
     # Toàn process chỉ 1 login cùng lúc — WS pool 16 nick không spam CF.
+    # Chrome UI (clearance không header) chạy SAU khi nhả gate — mở Chrome có thể 3 phút.
     if not _LOGIN_GATE.acquire(timeout=120):
         raise LoginBlockedError(
             "Login gate timeout — quá nhiều acc đang login",
@@ -1157,8 +1450,11 @@ def login_account(session: dict) -> dict:
         )
     try:
         return _login_account_locked(session, username=str(username), password=str(password))
+    except CfClearanceWithoutHeadersError:
+        pass
     finally:
         _LOGIN_GATE.release()
+    return _recover_cf_headers_via_chrome_ui(session, aid or "")
 
 
 def _login_account_locked(
@@ -1170,6 +1466,8 @@ def _login_account_locked(
       2) Capsolver giải → POST 1 lần có captcha
       3) Sai captcha tối đa thêm 1 lần (không refresh CF giữa chừng)
     HTTP 475 → đánh Lỗi + thử Chrome UI login (mặc định bật); fail → raise.
+    Playwright có cf_clearance nhưng thiếu cf-auth-token → CfClearanceWithoutHeadersError
+    (login_account nhả gate rồi login Chrome UI / xoso66_chrome_manual_login).
     """
     from xoso66_cf import (
         CfRateLimitError,
@@ -1186,28 +1484,35 @@ def _login_account_locked(
     )
 
     aid = _account_id_from_session(session)
+    pending_gap = _take_cf_header_gap_report(aid)
 
     # Tránh dính PHPSESSID của nick khác (cookie pollute → getBalance trả số dư lẫn).
     strip_identity_cookies(session)
 
     if not session_cf_ready(session):
+        if aid and _cf_header_gap_remaining(aid) > 0:
+            _raise_cf_header_gap(aid)
+        if _playwright_clearance_without_headers(
+            pending_gap if isinstance(pending_gap, dict) else None
+        ):
+            raise CfClearanceWithoutHeadersError(pending_gap)
         if is_cf_rate_limited(session):
             raise CfRateLimitError(
                 cf_rate_limit_message(session),
                 remaining_sec=cf_rate_limit_remaining(session),
             )
         report = refresh_cloudflare(session)
+        if report.get("ok"):
+            _clear_cf_header_gap(aid)
         if report.get("rate_limited"):
             raise CfRateLimitError(
                 cf_rate_limit_message(session),
                 remaining_sec=cf_rate_limit_remaining(session),
             )
         if not report.get("ok"):
-            raise ValueError(
-                "Không vượt được Cloudflare tự động. "
-                f"Chi tiết: {report}. "
-                "Chạy: pip install playwright && playwright install chromium"
-            )
+            if _playwright_clearance_without_headers(report):
+                raise CfClearanceWithoutHeadersError(report)
+            raise ValueError(_cf_auto_fail_message(report))
 
     http = _requests_session(session)
     bootstrap_prelogin(session, http=http)
@@ -1575,6 +1880,7 @@ def refresh_account_balance_to_db(
     bal = get_user_balance(session, refresh=refresh)
     if not bal.get("ok"):
         raw = bal.get("raw")
+        http_st = bal.get("http_status")
         if isinstance(raw, dict):
             err = str(raw.get("msg") or raw.get("message") or "")
             from xoso66_account_errors import maybe_mark_account_loi_from_api
@@ -1583,8 +1889,23 @@ def refresh_account_balance_to_db(
                 session, raw, source="getBalance", account_id=aid
             )
         else:
-            err = str(raw or bal.get("http_status") or "getBalance thất bại")
-        return {"ok": False, "account_id": aid, "error": err.strip() or "getBalance thất bại"}
+            err = str(raw or http_st or "getBalance thất bại")
+        # Body CF trống / chỉ số → chuẩn hóa để caller nhận diện 475.
+        try:
+            hs_i = int(http_st) if http_st is not None else 0
+        except (TypeError, ValueError):
+            hs_i = 0
+        if hs_i in (475, 403) and (
+            not err.strip() or err.strip() in (str(hs_i), f"HTTP {hs_i}")
+        ):
+            err = f"HTTP {hs_i}"
+        return {
+            "ok": False,
+            "account_id": aid,
+            "error": err.strip() or "getBalance thất bại",
+            "http_status": http_st,
+            "need_cf_refresh": bool(bal.get("need_cf_refresh")),
+        }
 
     balance_f = _as_money(bal.get("balance"))
     if balance_f is not None:
@@ -1985,12 +2306,16 @@ def ensure_session(
             )
         if session_cf_ready(acc):
             return
+        if _cf_header_gap_remaining(account_id) > 0:
+            return
         report = refresh_cloudflare(acc)
         if report.get("rate_limited"):
             raise CfRateLimitError(
                 cf_rate_limit_message(acc),
                 remaining_sec=cf_rate_limit_remaining(acc),
             )
+        if _playwright_clearance_without_headers(report):
+            _stash_cf_header_gap_report(account_id, report)
 
     if not session_cf_ready(acc):
         if has_token and not force_login:
@@ -2013,6 +2338,13 @@ def ensure_session(
             if bal.get("ok"):
                 _mark_session_logged_in(acc)
                 return
+            # Session chết trong lúc backoff HTTP → Chrome UI (không spam POST /login).
+            if _try_recover_dead_session_via_chrome_ui(
+                acc,
+                account_id,
+                reason=f"Login backoff ~{int(blocked_rem)}s — getBalance fail",
+            ):
+                return
             raise LoginBlockedError(
                 f"Login backoff ~{int(blocked_rem)}s (CF/spam) — getBalance vẫn fail",
                 remaining_sec=blocked_rem,
@@ -2024,6 +2356,13 @@ def ensure_session(
             bal = get_user_balance(acc)
             if bal.get("ok"):
                 _mark_session_logged_in(acc)
+                return
+            # Mất session + đang cooldown HTTP → Chrome UI (xoso66_chrome_manual_login).
+            if _try_recover_dead_session_via_chrome_ui(
+                acc,
+                account_id,
+                reason=f"Login cooldown ~{int(cooldown_rem)}s — getBalance fail",
+            ):
                 return
             raise RuntimeError(
                 f"Login cooldown ~{int(cooldown_rem)}s — getBalance vẫn fail"
@@ -2047,6 +2386,9 @@ def ensure_session(
         if _is_site_login_spam_msg(err_s):
             if _login_blocked_remaining(account_id) <= 0:
                 _mark_login_blocked(account_id, sec=LOGIN_SPAM_BACKOFF_SEC)
+            raise
+        # Clearance không header: login_account đã thử Chrome UI. Đừng Playwright lại.
+        if "thiếu cf-auth-token" in err_s:
             raise
         if not is_cf_rate_limited(acc):
             refresh_cloudflare(acc, prefer_playwright=True)
@@ -2073,11 +2415,22 @@ def ensure_session(
             )
         if not session_cf_ready(acc):
             refresh_cloudflare(acc)
-        if not session_is_valid(acc):
-            raise SessionInvalidError(
-                "Sau login + refresh CF vẫn không getBalance — thử: "
-                "python xoso66_login.py -a acc1 --refresh-cf"
-            )
+        if session_is_valid(acc):
+            persist_session(account_id, acc)
+            return acc
+        # HTTP login xong vẫn không getBalance → Chrome UI (mất session).
+        if _try_recover_dead_session_via_chrome_ui(
+            acc,
+            account_id,
+            reason="Sau login + refresh CF vẫn không getBalance",
+        ):
+            persist_session(account_id, acc)
+            return acc
+        raise SessionInvalidError(
+            "Sau login + refresh CF vẫn không getBalance — thử: "
+            "python xoso66_chrome_manual_login.py -a "
+            f"{account_id}"
+        )
     return acc
 
 

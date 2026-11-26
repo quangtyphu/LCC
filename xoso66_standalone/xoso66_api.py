@@ -1082,9 +1082,13 @@ def api_update_deposit_order_status(
     order_id: int, body: DepositOrderPatchBody
 ) -> dict[str, Any]:
     """CMS — đổi trạng thái lệnh / cột Site trong deposit_orders."""
-    from xoso66_auto_deposit import release_deposit_order_tracking
+    from xoso66_auto_deposit import (
+        maybe_unlock_khoa_nap_after_success,
+        release_deposit_order_tracking,
+    )
     from xoso66_deposit_orders_db import (
         DEPOSIT_ORDER_TERMINAL_STATUSES,
+        DEPOSIT_SUCCESS_STATUS,
         get_deposit_order,
         update_deposit_order,
     )
@@ -1135,9 +1139,12 @@ def api_update_deposit_order_status(
 
     update_deposit_order(int(order_id), **updates)
 
+    aid = str(row.get("account_id") or "")
     new_st = str(updates.get("status") or row.get("status") or "").strip()
     if new_st in DEPOSIT_ORDER_TERMINAL_STATUSES:
-        release_deposit_order_tracking(str(row.get("account_id") or ""))
+        release_deposit_order_tracking(aid)
+    if new_st == DEPOSIT_SUCCESS_STATUS and aid:
+        maybe_unlock_khoa_nap_after_success(aid)
 
     out = get_deposit_order(int(order_id))
     return out if out else {"id": order_id, **updates}

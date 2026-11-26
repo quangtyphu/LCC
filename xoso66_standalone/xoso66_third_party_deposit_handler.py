@@ -335,8 +335,38 @@ def create_xoso66_deposit_order(account_id: str, amount: int) -> dict[str, Any]:
     qr_b64 = _qr_to_base64(qr_path, transfer_info=ti)
     if not qr_b64:
         print(
-            f"[CREATE-DEPOSIT] [{user}] không có QR hợp lệ từ cổng — "
+            f"[CREATE-DEPOSIT] [{username}] không có QR hợp lệ từ cổng — "
             f"bên thứ 3 có thể báo «mã QR không hợp lệ»",
+            flush=True,
+        )
+
+    serial_no = ""
+    try:
+        from xoso66_deposit_tracking import capture_latest_deposit_serial_no
+
+        cap = capture_latest_deposit_serial_no(
+            session,
+            since_ms=since_ms,
+            account_id=aid,
+            amount_vnd=int(amount),
+            retries=5,
+            retry_delay_sec=1.5,
+        )
+        if cap.get("ok"):
+            serial_no = str(cap.get("serial_no") or "").strip()
+            print(
+                f"[CREATE-DEPOSIT] [{username}] serial={serial_no}",
+                flush=True,
+            )
+        else:
+            print(
+                f"[CREATE-DEPOSIT] [{username}] chưa lấy được serial "
+                f"(poll sau sẽ thử lại): {cap.get('error')}",
+                flush=True,
+            )
+    except Exception as e:
+        print(
+            f"[CREATE-DEPOSIT] [{username}] capture serial lỗi: {e}",
             flush=True,
         )
 
@@ -344,7 +374,7 @@ def create_xoso66_deposit_order(account_id: str, amount: int) -> dict[str, Any]:
         account_id=aid,
         username=username,
         amount=int(amount),
-        serial_no="",
+        serial_no=serial_no,
         trade_no=str(dep.get("trade_no") or ""),
         status="Đã tạo đơn",
         order_placed_at_ms=since_ms,
@@ -359,6 +389,7 @@ def create_xoso66_deposit_order(account_id: str, amount: int) -> dict[str, Any]:
         "username": username,
         "amount": int(amount),
         "order_placed_at_ms": since_ms,
+        "serial_no": serial_no,
         "trade_no": dep.get("trade_no"),
         "qr_base64": qr_b64,
         "qr_image_path": qr_path,
@@ -1028,10 +1059,20 @@ def _create_deposit_impl() -> Any:
         except Exception:
             pass
         try:
-            from xoso66_auto_deposit import release_deposit_reserve
+            from xoso66_auto_deposit import (
+                note_deposit_create_api_result,
+                release_deposit_reserve,
+            )
 
             # Giữ cache khi proxy chết — tránh WS-pool spam /create-deposit ngay.
             release_deposit_reserve(aid, clear_cache=not proxy_hit)
+            note_deposit_create_api_result(
+                aid,
+                ok=False,
+                proxy_error=proxy_hit,
+                amount=amount,
+                error=str(e),
+            )
         except Exception:
             pass
         return jsonify(
@@ -1050,9 +1091,19 @@ def _create_deposit_impl() -> Any:
         except Exception:
             pass
         try:
-            from xoso66_auto_deposit import release_deposit_reserve
+            from xoso66_auto_deposit import (
+                note_deposit_create_api_result,
+                release_deposit_reserve,
+            )
 
             release_deposit_reserve(aid, clear_cache=not proxy_hit)
+            note_deposit_create_api_result(
+                aid,
+                ok=False,
+                proxy_error=proxy_hit,
+                amount=amount,
+                error=str(result.get("error") or "tạo đơn nạp thất bại"),
+            )
         except Exception:
             pass
         if proxy_hit:
@@ -1073,9 +1124,13 @@ def _create_deposit_impl() -> Any:
     order_id = int(result["order_id"])
 
     try:
-        from xoso66_auto_deposit import release_deposit_reserve
+        from xoso66_auto_deposit import (
+            note_deposit_create_api_result,
+            release_deposit_reserve,
+        )
 
         release_deposit_reserve(aid)
+        note_deposit_create_api_result(aid, ok=True)
     except Exception:
         pass
 

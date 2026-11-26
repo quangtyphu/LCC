@@ -19,11 +19,14 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, TypeVar
 from urllib.parse import urlparse
+
+_T = TypeVar("_T")
 
 if sys.platform == "win32":
     for stream in (sys.stdout, sys.stderr):
@@ -164,12 +167,91 @@ def _window_pid(win: Any) -> int:
         return 0
 
 
+def _run_with_timeout(
+    fn: Callable[[], _T],
+    timeout_sec: float,
+    *,
+    label: str = "uia",
+) -> _T:
+    """
+    Chạy fn trên daemon thread; quá hạn → TimeoutError.
+    Dùng cho thao tác UIA có thể treo (không tin SetGlobalSearchTimeout).
+    """
+    box: dict[str, Any] = {"done": False, "err": None, "out": None}
+
+    def _worker() -> None:
+        try:
+            box["out"] = fn()
+        except Exception as exc:  # noqa: BLE001 — trả về caller
+            box["err"] = exc
+        finally:
+            box["done"] = True
+
+    t = threading.Thread(target=_worker, name=f"uia-timeout:{label}", daemon=True)
+    t.start()
+    t.join(max(0.05, float(timeout_sec)))
+    if not box["done"]:
+        raise TimeoutError(f"{label}_timeout_{timeout_sec:.1f}s")
+    if box["err"] is not None:
+        raise box["err"]
+    return box["out"]  # type: ignore[return-value]
+
+
+def _chrome_exe_pids() -> set[int]:
+    """Mọi PID image name = chrome.exe (loại Cursor/Zalo cùng Chrome_WidgetWin_1)."""
+    if sys.platform != "win32":
+        return set()
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        TH32CS_SNAPPROCESS = 0x00000002
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        kernel32 = ctypes.windll.kernel32
+        snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if snap == -1:
+            return set()
+        out: set[int] = set()
+        try:
+            pe = PROCESSENTRY32W()
+            pe.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            if not kernel32.Process32FirstW(snap, ctypes.byref(pe)):
+                return set()
+            while True:
+                exe = str(pe.szExeFile or "").strip().lower()
+                if exe == "chrome.exe":
+                    out.add(int(pe.th32ProcessID))
+                if not kernel32.Process32NextW(snap, ctypes.byref(pe)):
+                    break
+        finally:
+            kernel32.CloseHandle(snap)
+        return out
+    except Exception:
+        return set()
+
+
 def _enum_chrome_top_windows() -> list[tuple[int, int, str]]:
     """
-    HWND Chrome top-level qua Win32 EnumWindows.
+    HWND Google Chrome top-level qua Win32 EnumWindows.
 
     Không dùng auto.GetRootControl().GetChildren() — UIA hay treo vô hạn khi
     có Chrome/profile kẹt hoặc cửa sổ không phản hồi accessibility.
+
+    Chỉ giữ process chrome.exe — Cursor/Zalo cũng dùng class Chrome_WidgetWin_1.
     """
     if sys.platform != "win32":
         return []
@@ -179,6 +261,7 @@ def _enum_chrome_top_windows() -> list[tuple[int, int, str]]:
     except Exception:
         return []
 
+    chrome_pids = _chrome_exe_pids()
     user32 = ctypes.windll.user32
     found: list[tuple[int, int, str]] = []
     WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
@@ -193,13 +276,17 @@ def _enum_chrome_top_windows() -> list[tuple[int, int, str]]:
                 return True
             if cls.value != "Chrome_WidgetWin_1":
                 return True
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            pid_i = int(pid.value or 0)
+            # Có danh sách chrome.exe → lọc; rỗng (lỗi snapshot) thì giữ class-only.
+            if chrome_pids and pid_i not in chrome_pids:
+                return True
             n = int(user32.GetWindowTextLengthW(hwnd) or 0)
             title_buf = ctypes.create_unicode_buffer(max(n + 1, 1))
             user32.GetWindowTextW(hwnd, title_buf, n + 1)
             title = str(title_buf.value or "")
-            pid = wintypes.DWORD(0)
-            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-            found.append((int(hwnd), int(pid.value or 0), title))
+            found.append((int(hwnd), pid_i, title))
         except Exception:
             pass
         return True
@@ -316,43 +403,42 @@ def _resolve_chrome_allow_pids(
 
 
 def _bring_window_to_front(win: Any) -> bool:
-    """Đưa đúng cửa sổ Chrome CMS lên trước (tránh dính Chrome khác đang mở)."""
+    """
+    Đưa cửa sổ Chrome CMS lên trước — Win32 nhẹ, không maximize / AttachThreadInput
+    (2 màn hình + UIA SetFocus hay kẹt). Không gọi UIA SetFocus (có thể treo COM).
+    """
     ok = False
+    hwnd = 0
     try:
-        win.SetFocus()
-        ok = True
+        hwnd = int(getattr(win, "NativeWindowHandle", 0) or 0)
     except Exception:
-        try:
-            win.SetActive()
-            ok = True
-        except Exception:
-            pass
-    if sys.platform == "win32":
+        hwnd = 0
+    if sys.platform == "win32" and hwnd:
         try:
             import ctypes
 
-            hwnd = int(getattr(win, "NativeWindowHandle", 0) or 0)
-            if hwnd:
-                user32 = ctypes.windll.user32
-                # Profile CMS hay nhớ cửa sổ nhỏ. Phóng to trước khi gõ,
-                # không thì ô đăng nhập bị che.
-                SW_SHOWMAXIMIZED = 3
-                user32.ShowWindow(hwnd, SW_SHOWMAXIMIZED)
-                user32.BringWindowToTop(hwnd)
-                # AttachThreadInput giúp SetForegroundWindow khi bị Windows chặn.
-                fg = user32.GetForegroundWindow()
-                cur_tid = user32.GetWindowThreadProcessId(fg, None)
-                tgt_tid = user32.GetWindowThreadProcessId(hwnd, None)
-                if cur_tid and tgt_tid and cur_tid != tgt_tid:
-                    user32.AttachThreadInput(cur_tid, tgt_tid, True)
-                    user32.SetForegroundWindow(hwnd)
-                    user32.AttachThreadInput(cur_tid, tgt_tid, False)
-                else:
-                    user32.SetForegroundWindow(hwnd)
-                ok = True
+            user32 = ctypes.windll.user32
+            SW_SHOW = 5
+            user32.ShowWindow(hwnd, SW_SHOW)
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+            ok = True
         except Exception:
             pass
     return ok
+
+
+def _control_from_handle(auto: Any, hwnd: int, *, timeout_sec: float = 3.0) -> Any | None:
+    """
+    ControlFromHandle trên cùng thread (đã COM init).
+    Không đẩy sang thread khác — UIA control không cross-apartment.
+    timeout_sec giữ API; hang cứng dựa vào wall-timeout login + walk deadline.
+    """
+    _ = timeout_sec
+    try:
+        return auto.ControlFromHandle(int(hwnd))
+    except Exception:
+        return None
 
 
 def _find_chrome_windows(
@@ -375,10 +461,7 @@ def _find_chrome_windows(
                 continue
             if pid_filter is not None and pid not in pid_filter:
                 continue
-            try:
-                w = auto.ControlFromHandle(hwnd)
-            except Exception:
-                continue
+            w = _control_from_handle(auto, hwnd, timeout_sec=3.0)
             if w is None:
                 continue
             out.append(w)
@@ -395,7 +478,21 @@ def _pick_site_window(wins: list[Any]) -> Any | None:
             n = str(getattr(w, "Name", "") or "")
         except Exception:
             n = ""
-        if any(k in n for k in ("XOSO", "xoso", "Trang chủ", "whskxk", "whsbzk", "404", "Đăng", "Welcome")):
+        if any(
+            k in n
+            for k in (
+                "XOSO",
+                "xoso",
+                "Trang chủ",
+                "whskxk",
+                "whsbzk",
+                "404",
+                "Đăng",
+                "Welcome",
+                "Google Chrome",
+                "CMS",
+            )
+        ):
             return w
     return wins[0]
 
@@ -433,9 +530,18 @@ def _navigate_omnibox(win: Any, auto: Any, url: str) -> bool:
         return False
 
 
-def _walk_controls(ctrl: Any, auto: Any, *, max_depth: int = 30):
+def _walk_controls(
+    ctrl: Any,
+    auto: Any,
+    *,
+    max_depth: int = 30,
+    deadline: float = 0.0,
+):
+    """Walk UIA tree; dừng sớm nếu quá deadline (tránh WalkControl Zalo/Chrome treo lâu)."""
     try:
         for c, depth in auto.WalkControl(ctrl, maxDepth=max_depth):
+            if deadline > 0 and time.time() >= deadline:
+                return
             yield c, depth
     except Exception:
         return
@@ -763,9 +869,12 @@ def _on_cf_challenge(win: Any, auto: Any) -> bool:
     return False
 
 
-def _control_names(win: Any, auto: Any, *, max_depth: int = 30) -> list[str]:
+def _control_names(
+    win: Any, auto: Any, *, max_depth: int = 30, walk_timeout_sec: float = 5.0
+) -> list[str]:
     names: list[str] = []
-    for c, _d in _walk_controls(win, auto, max_depth=max_depth):
+    deadline = time.time() + max(1.0, float(walk_timeout_sec))
+    for c, _d in _walk_controls(win, auto, max_depth=max_depth, deadline=deadline):
         try:
             n = str(getattr(c, "Name", "") or "").strip()
             if n:
@@ -816,7 +925,14 @@ def _refresh_page(win: Any, auto: Any) -> None:
             pass
 
 
-def _scan_post_login(win: Any, auto: Any, username: str, *, max_depth: int = 18) -> dict[str, Any]:
+def _scan_post_login(
+    win: Any,
+    auto: Any,
+    username: str,
+    *,
+    max_depth: int = 18,
+    walk_timeout_sec: float = 5.0,
+) -> dict[str, Any]:
     """
     Một lần WalkControl sau khi bấm Đăng nhập.
     Chỉ OK khi có dấu hiệu ĐÃ login (Đăng xuất / Thành viên…) — không tin «form biến mất».
@@ -834,8 +950,9 @@ def _scan_post_login(win: Any, auto: Any, username: str, *, max_depth: int = 18)
     save_labels = ("Lưu", "Save", "Save password")
     # Không gồm «Kho báu» — link đó có cả khi chưa đăng nhập.
     member_keys = ("Số dư", "Thành viên", "Nạp tiền", "Rút tiền")
+    deadline = time.time() + max(1.0, float(walk_timeout_sec))
 
-    for c, depth in _walk_controls(win, auto, max_depth=max_depth):
+    for c, depth in _walk_controls(win, auto, max_depth=max_depth, deadline=deadline):
         try:
             ctype = str(getattr(c, "ControlTypeName", "") or "")
             name = str(getattr(c, "Name", "") or "").strip()
@@ -947,10 +1064,12 @@ def _scan_pre_login(
     username: str = "",
     *,
     max_depth: int = 20,
+    walk_timeout_sec: float = 5.0,
 ) -> dict[str, Any]:
     """
     Một lần WalkControl trước login.
     Chrome SPA thường KHÔNG set IsPassword trên ô mật khẩu → fallback: 2 Edit + nút Đăng nhập.
+    walk_timeout_sec cắt WalkControl chậm/treo (deadline trong vòng lặp).
     """
     pass_el: Any | None = None
     all_edits: list[Any] = []
@@ -961,15 +1080,20 @@ def _scan_pre_login(
     has_member = False
     has_1970 = False
     has_cf = False
+    walk_timed_out = False
     u = str(username or "").strip().lower()
     member_keys = ("Kho báu", "Số dư", "Thành viên", "Nạp tiền", "Rút tiền")
+    deadline = time.time() + max(1.0, float(walk_timeout_sec))
 
     try:
         title = str(getattr(win, "Name", "") or "")
     except Exception:
         title = ""
 
-    for c, depth in _walk_controls(win, auto, max_depth=max_depth):
+    for c, depth in _walk_controls(win, auto, max_depth=max_depth, deadline=deadline):
+        if time.time() >= deadline:
+            walk_timed_out = True
+            break
         try:
             ctype = str(getattr(c, "ControlTypeName", "") or "")
             name = str(getattr(c, "Name", "") or "").strip()
@@ -1012,6 +1136,12 @@ def _scan_pre_login(
             break
         if has_cf and depth >= 8:
             break
+    else:
+        # Hết generator vì deadline trong _walk_controls.
+        if time.time() >= deadline and not (
+            (pass_el is not None or len(all_edits) >= 2) and has_login_btn
+        ):
+            walk_timed_out = True
 
     # Fallback: 2 ô edit cạnh Đăng nhập = user + pass (IsPassword thường False trên Chrome).
     user_el: Any | None = None
@@ -1084,6 +1214,7 @@ def _scan_pre_login(
         "pass_el": pass_el,
         "captcha_el": captcha_el,
         "blank_shell": blank_shell,
+        "walk_timed_out": walk_timed_out,
     }
 
 
@@ -1107,6 +1238,40 @@ def ui_login_in_chrome(
             "msg": "pip install uiautomation",
         }
 
+    # Bắt buộc COM init trên thread hiện tại (reconcile/worker hay thiếu → UIA fail/treo).
+    _uia_cm = None
+    try:
+        _uia_cm = auto.UIAutomationInitializerInThread(debug=False)
+        _uia_cm.__enter__()
+    except Exception as exc:
+        _log(f"COM init warn: {exc}")
+
+    try:
+        return _ui_login_in_chrome_loop(
+            auto,
+            username=username,
+            password=password,
+            timeout_sec=timeout_sec,
+            chrome_pid=chrome_pid,
+            profile_dir=profile_dir,
+        )
+    finally:
+        if _uia_cm is not None:
+            try:
+                _uia_cm.__exit__(None, None, None)
+            except Exception:
+                pass
+
+
+def _ui_login_in_chrome_loop(
+    auto: Any,
+    *,
+    username: str,
+    password: str,
+    timeout_sec: int,
+    chrome_pid: int,
+    profile_dir: Path | None,
+) -> dict[str, Any]:
     auto.SetGlobalSearchTimeout(0.25)
     deadline = time.time() + max(45, int(timeout_sec))
     last: dict[str, Any] = {"phase": "find_window"}
@@ -1120,6 +1285,7 @@ def ui_login_in_chrome(
     wait_page_since = 0.0
     last_progress = 0.0
     logout_attempted = False
+    uia_timeout_n = 0
     t_loop0 = time.time()
     brought_front = False
     allow_pids = _resolve_chrome_allow_pids(
@@ -1143,9 +1309,31 @@ def ui_login_in_chrome(
                 if refreshed:
                     allow_pids = refreshed
                 last_pid_refresh = now
-            wins = _find_chrome_windows(auto, allow_pids=allow_pids)
+            if last_progress <= 0 or (now - last_progress) >= 2.0:
+                _log(f"phase=find {now - t_loop0:.1f}s allow_pids={len(allow_pids)}")
+                last_progress = now
+            try:
+                wins = _find_chrome_windows(auto, allow_pids=allow_pids)
+            except TimeoutError as exc:
+                uia_timeout_n += 1
+                _log(f"phase=find UIA timeout ({exc}) n={uia_timeout_n}")
+                if uia_timeout_n >= 8:
+                    return {
+                        "ok": False,
+                        "error": "uia_hang",
+                        "msg": str(exc),
+                        "uia_timeout_n": uia_timeout_n,
+                    }
+                time.sleep(0.3)
+                continue
         else:
-            wins = _find_chrome_windows(auto)
+            try:
+                wins = _find_chrome_windows(auto)
+            except TimeoutError as exc:
+                uia_timeout_n += 1
+                _log(f"phase=find UIA timeout ({exc}) n={uia_timeout_n}")
+                time.sleep(0.3)
+                continue
         win = _pick_site_window(wins)
         if win is None:
             last = {"phase": "wait_chrome", "allow_pids": len(allow_pids)}
@@ -1167,6 +1355,7 @@ def ui_login_in_chrome(
                 title0 = str(getattr(win, "Name", "") or "")[:80]
             except Exception:
                 pass
+            _log(f"phase=bring pid={_window_pid(win)} title={title0!r}")
             _bring_window_to_front(win)
             brought_front = True
             _log(
@@ -1178,8 +1367,26 @@ def ui_login_in_chrome(
             dismissed_restore = True
 
         # 1 scan / vòng — không gọi looks_logged_in + page_ready + blank riêng.
-        st = _scan_pre_login(win, auto, username, max_depth=20)
+        if last_progress <= 0 or (time.time() - last_progress) >= 2.0:
+            _log(f"phase=scan {time.time() - t_loop0:.1f}s")
+            last_progress = time.time()
+        st = _scan_pre_login(
+            win, auto, username, max_depth=20, walk_timeout_sec=5.0
+        )
         now = time.time()
+        if st.get("walk_timed_out") and not st.get("form_ready"):
+            uia_timeout_n += 1
+            _log(f"phase=scan walk_timeout n={uia_timeout_n}")
+            if uia_timeout_n >= 10:
+                return {
+                    "ok": False,
+                    "error": "uia_hang",
+                    "msg": "WalkControl timed out repeatedly",
+                    "uia_timeout_n": uia_timeout_n,
+                    "last": last,
+                }
+            time.sleep(0.2)
+            continue
 
         if st.get("logged_in") and not st.get("form_ready") and not typed_once:
             if not logout_attempted:
@@ -1395,6 +1602,12 @@ def wait_chrome_login_form_ready(
     meta: dict[str, Any] = {"url": url, "phase": "launch"}
     proc = None
     t0 = time.time()
+    _uia_cm = None
+    try:
+        _uia_cm = auto.UIAutomationInitializerInThread(debug=False)
+        _uia_cm.__enter__()
+    except Exception as exc:
+        _log(f"[READY-TEST] COM init warn: {exc}")
     try:
         mark_chrome_clean_exit(profile_dir)
         _log(f"[READY-TEST] Mở Chrome URL trực tiếp: {url}")
@@ -1498,6 +1711,11 @@ def wait_chrome_login_form_ready(
         _log(f"[READY-TEST] FAIL — hết giờ ({meta['elapsed_sec']}s)")
         return meta
     finally:
+        if _uia_cm is not None:
+            try:
+                _uia_cm.__exit__(None, None, None)
+            except Exception:
+                pass
         mark_chrome_clean_exit(profile_dir)
         terminate_chrome(proc)
         mark_chrome_clean_exit(profile_dir)
@@ -1584,7 +1802,7 @@ def login_via_chrome_ui(
         last_msg = ""
         has_php = False
         has_cf = False
-        for attempt in range(1, 13):
+        for attempt in range(1, 4):
             source = "disk"
             live: dict[str, str] = {}
             if cdp_port:
@@ -1604,7 +1822,7 @@ def login_via_chrome_ui(
             has_php = bool(cookies.get("PHPSESSID"))
             has_cf = bool(cookies.get("cf_clearance"))
             _log(
-                f"Chrome còn mở try={attempt}/12 "
+                f"Chrome còn mở try={attempt}/3 "
                 f"PHPSESSID={has_php} cf_clearance={has_cf} via={source}"
             )
             if not (has_php and has_cf):
@@ -1638,7 +1856,7 @@ def login_via_chrome_ui(
             last_msg = str(
                 raw.get("msg") or bal.get("reason") or bal.get("http_status") or "session chưa hợp lệ"
             )
-            _log(f"getBalance chưa OK (try {attempt}/12): {last_msg}")
+            _log(f"getBalance chưa OK (try {attempt}/3): {last_msg}")
             time.sleep(3.0)
 
         return {
@@ -1684,9 +1902,9 @@ def login_via_chrome_extension(
 
 
 def login_account_via_extension(account_id: str, *, timeout_sec: int = 180) -> dict[str, Any]:
-    """Resolve CMS profile + credentials → UI login → sync cookie → Đang Chơi."""
+    """Resolve CMS profile + credentials → UI login → sync cookie → Đủ ngày."""
     from xoso66_accounts_db import (
-        STATUS_DANG_CHOI,
+        STATUS_DU_NGAY,
         get_account,
         set_account_status,
         update_account,
@@ -1750,9 +1968,9 @@ def login_account_via_extension(account_id: str, *, timeout_sec: int = 180) -> d
         )
         if ext.get("verified"):
             row2 = get_account(aid) or {}
-            if str(row2.get("status") or "").strip() != STATUS_DANG_CHOI:
+            if str(row2.get("status") or "").strip() != STATUS_DU_NGAY:
                 set_account_status(
-                    aid, STATUS_DANG_CHOI, reason="Login Chrome UI (không CDP)"
+                    aid, STATUS_DU_NGAY, reason="Login Chrome UI (không CDP)"
                 )
             return {
                 "ok": True,
@@ -1786,9 +2004,9 @@ def login_account_via_extension(account_id: str, *, timeout_sec: int = 180) -> d
                 "sync": sync,
             }
         row2 = get_account(aid) or {}
-        if str(row2.get("status") or "").strip() != STATUS_DANG_CHOI:
+        if str(row2.get("status") or "").strip() != STATUS_DU_NGAY:
             set_account_status(
-                aid, STATUS_DANG_CHOI, reason="Login Chrome UI (không CDP)"
+                aid, STATUS_DU_NGAY, reason="Login Chrome UI (không CDP)"
             )
         return {
             "ok": True,
@@ -1815,9 +2033,9 @@ def login_account_via_extension(account_id: str, *, timeout_sec: int = 180) -> d
             sync_retry = sync_after_manual_login(aid, profile_dir)
             if sync_retry.get("ok"):
                 row2 = get_account(aid) or {}
-                if str(row2.get("status") or "").strip() != STATUS_DANG_CHOI:
+                if str(row2.get("status") or "").strip() != STATUS_DU_NGAY:
                     set_account_status(
-                        aid, STATUS_DANG_CHOI, reason="Login Chrome UI (sync retry)"
+                        aid, STATUS_DU_NGAY, reason="Login Chrome UI (sync retry)"
                     )
                 if out.get("chrome_left_open"):
                     terminate_chrome_profile(profile_dir)

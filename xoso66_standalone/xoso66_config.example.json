@@ -3,8 +3,8 @@
   "_assign_strategy": "1 = cược ngày cao (còn cap) → slot lớn nhất; 2 = acc cược ngày thấp→cao, mỗi acc 1 mức còn lại (to→nhỏ); 3 = 1 cặp/phiên — 2 acc chênh số dư nhỏ nhất, cùng mức Tài/Xỉu",
   "_assign_match_mode": "0 = cược phần gán được (không cân Tài/Xỉu); 1 = khớp hết mức + cân tổng 2 bên (hủy phiên nếu dư). Vẫn theo assign_strategy. Strategy 3 bỏ qua — chỉ cần cặp cân.",
   "_consolidate": "strategy 3: consolidate_min_withdraw_vnd (300k), consolidate_no_deposit (true = không nạp), consolidate_pair_max_gap_vnd (chênh floor 10k liền kề ≤ XXX; 0 = floor bằng nhau), consolidate_withdraw_delay_sec (420=7p), consolidate_min_ws_balance_vnd (sàn mở WS, mặc định 50k)",
-  "_daily_bet_cap": "895000 ≈ điểm danh 888k; 2695000 ≈ Cửa 1 Nhiệm vụ MINI GAME (target 2688000). Cap chỉ dừng cược; claim theo daily thật. Hết acc còn room cap: daily_bet_cap_raise_enabled=true → nâng daily_bet_cap_vnd = raise_vnd (không đổi assign_strategy); false → assign_strategy=2 (không nâng cap). Đủ ngày còn room vào WS qua fill. Sau nâng cap: gộp pool + list nạp; ưu tiên cược ngày < game_worker.ws_fill_under_milestone_daily_vnd (890k) rồi ws_fill_priority.",
-  "_daily_bet_cap_reset": "00:05 giờ VN: ghi auto_bet.daily_bet_cap_vnd=value_vnd (895000), min_jackpot_vnd (2 tỷ), side_total_low_vnd (50k), auto_bet.enabled=true (auto_bet_enabled). Tắt scheduler: enabled=false.",
+  "_daily_bet_cap": "Hết nick (gồm đang WS) → assign_strategy=2, rồi raise nếu còn tầng. Sau raise: còn room → strategy 1; vẫn hết nick → giữ 2. deposit_raise: hết 890 → 1005 (nick nạp≥min được room 1005; nạp≥play_min mới Đang Chơi — thiếu thì nạp play_min−xxx). raise_enabled: hết 1005 → 2695 + min_jackpot=4 tỷ / step=400tr / side=100k.",
+  "_daily_bet_cap_reset": "00:02 giờ VN: ghi daily_bet_cap_vnd=895000, min_jackpot_vnd=2 tỷ, jackpot_side_step_vnd=300tr, side_total_low_vnd=50k, max_bet_per_user_vnd=50k, assign_strategy=1, auto_bet.enabled=true. Tắt scheduler: enabled=false.",
   "auto_deposit": {
     "amount_vnd": 1000000,
     "deposit_channel_id": 220,
@@ -36,6 +36,10 @@
     "daily_bet_cap_vnd": 892000,
     "daily_bet_cap_raise_enabled": true,
     "daily_bet_cap_raise_vnd": 2695000,
+    "daily_bet_cap_deposit_raise_enabled": false,
+    "daily_bet_cap_deposit_raise_vnd": 1005000,
+    "daily_bet_cap_deposit_raise_min_deposit_vnd": 300000,
+    "daily_bet_cap_deposit_raise_play_min_deposit_vnd": 300000,
     "assign_strategy": 3,
     "assign_match_mode": 0,
     "consolidate_min_withdraw_vnd": 300000,
@@ -63,10 +67,13 @@
   "daily_bet_cap_reset": {
     "enabled": true,
     "hour": 0,
-    "minute": 5,
+    "minute": 2,
     "value_vnd": 895000,
     "min_jackpot_vnd": 2000000000,
+    "jackpot_side_step_vnd": 300000000,
     "side_total_low_vnd": 50000,
+    "max_bet_per_user_vnd": 50000,
+    "assign_strategy": 1,
     "auto_bet_enabled": true
   },
   "game_domains": {

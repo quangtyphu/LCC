@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
 """
-Đặt lại auto_bet hàng ngày (giờ VN): daily_bet_cap_vnd, min_jackpot_vnd, side_total_low_vnd,
-và bật auto_bet.enabled (mặc định true dù đang false).
+Đặt lại auto_bet hàng ngày (giờ VN): daily_bet_cap_vnd, min_jackpot_vnd,
+jackpot_side_step_vnd, side_total_low_vnd, max_bet_per_user_vnd,
+assign_strategy, và bật auto_bet.enabled (mặc định true dù đang false).
 
-Mặc định: 00:05 → cap 895000 (mốc điểm danh), min_jackpot 2 tỷ, side_total_low 50k.
-Trong ngày có thể nâng cap/ngưỡng hũ; sau nửa đêm scheduler kéo về lại.
+Mặc định: 00:02 → cap 895000, min_jackpot 2 tỷ, jackpot_side_step 300tr,
+side_total_low 50k, max_bet_per_user 50k, assign_strategy 1. Trong ngày có
+thể nâng cap/ngưỡng hũ (vd raise 2.695tr); sau nửa đêm scheduler kéo về lại.
 """
 
 from __future__ import annotations
@@ -24,7 +26,10 @@ _RUN_LOCK = threading.Lock()
 _STATE_FILE = Path(cms_game_data_dir()) / "daily_bet_cap_reset_state.json"
 _CAP_PATH = ("auto_bet", "daily_bet_cap_vnd")
 _MIN_JP_PATH = ("auto_bet", "min_jackpot_vnd")
+_JP_STEP_PATH = ("auto_bet", "jackpot_side_step_vnd")
 _SIDE_LOW_PATH = ("auto_bet", "side_total_low_vnd")
+_MAX_BET_PER_USER_PATH = ("auto_bet", "max_bet_per_user_vnd")
+_ASSIGN_STRATEGY_PATH = ("auto_bet", "assign_strategy")
 _ENABLED_PATH = ("auto_bet", "enabled")
 
 
@@ -57,8 +62,20 @@ def _target_side_total_low_vnd() -> int:
     return int(_cfg().get("side_total_low_vnd", 50_000))
 
 
+def _target_jackpot_side_step_vnd() -> int:
+    return int(_cfg().get("jackpot_side_step_vnd", 300_000_000))
+
+
+def _target_max_bet_per_user_vnd() -> int:
+    return int(_cfg().get("max_bet_per_user_vnd", 50_000))
+
+
 def _target_auto_bet_enabled() -> bool:
     return bool(_cfg().get("auto_bet_enabled", True))
+
+
+def _target_assign_strategy() -> int:
+    return int(_cfg().get("assign_strategy", 1))
 
 
 def _worker_tick_sec() -> float:
@@ -91,7 +108,10 @@ def _mark_reset_done(
     cap_vnd: int,
     *,
     min_jackpot_vnd: int,
+    jackpot_side_step_vnd: int,
     side_total_low_vnd: int,
+    max_bet_per_user_vnd: int,
+    assign_strategy: int,
 ) -> None:
     from datetime import datetime, timezone
 
@@ -101,7 +121,10 @@ def _mark_reset_done(
             "reset_ran": True,
             "cap_vnd": int(cap_vnd),
             "min_jackpot_vnd": int(min_jackpot_vnd),
+            "jackpot_side_step_vnd": int(jackpot_side_step_vnd),
             "side_total_low_vnd": int(side_total_low_vnd),
+            "max_bet_per_user_vnd": int(max_bet_per_user_vnd),
+            "assign_strategy": int(assign_strategy),
             "done_at": datetime.now(timezone.utc).isoformat(),
         }
     )
@@ -120,7 +143,10 @@ def _auto_bet_at_daily_targets(ab: dict[str, Any] | None) -> bool:
     targets = (
         ("daily_bet_cap_vnd", _target_cap_vnd()),
         ("min_jackpot_vnd", _target_min_jackpot_vnd()),
+        ("jackpot_side_step_vnd", _target_jackpot_side_step_vnd()),
         ("side_total_low_vnd", _target_side_total_low_vnd()),
+        ("max_bet_per_user_vnd", _target_max_bet_per_user_vnd()),
+        ("assign_strategy", _target_assign_strategy()),
     )
     for key, target in targets:
         prev = _auto_bet_int(ab, key)
@@ -155,25 +181,34 @@ def run_daily_bet_cap_reset(*, reason: str = "scheduled") -> bool:
             return False
         cap = _target_cap_vnd()
         min_jp = _target_min_jackpot_vnd()
+        jp_step = _target_jackpot_side_step_vnd()
         side_low = _target_side_total_low_vnd()
+        max_bet = _target_max_bet_per_user_vnd()
+        assign_s = _target_assign_strategy()
         ab = load_config().get("auto_bet")
         ab_dict = ab if isinstance(ab, dict) else None
         if _auto_bet_at_daily_targets(ab_dict):
             _mark_reset_done(
                 cap,
                 min_jackpot_vnd=min_jp,
+                jackpot_side_step_vnd=jp_step,
                 side_total_low_vnd=side_low,
+                max_bet_per_user_vnd=max_bet,
+                assign_strategy=assign_s,
             )
             print(
-                f"[CAP-RESET] Cap/min_jackpot/side_total_low đã đúng mốc — "
-                f"đánh dấu đã reset ({reason})",
+                f"[CAP-RESET] Cap/min_jackpot/jackpot_side_step/side_total_low/"
+                f"max_bet_per_user/assign_strategy đã đúng mốc — đánh dấu đã reset ({reason})",
                 flush=True,
             )
             return True
         writes: list[tuple[tuple[str, ...], int, int | None]] = [
             (_CAP_PATH, cap, _auto_bet_int(ab_dict, "daily_bet_cap_vnd")),
             (_MIN_JP_PATH, min_jp, _auto_bet_int(ab_dict, "min_jackpot_vnd")),
+            (_JP_STEP_PATH, jp_step, _auto_bet_int(ab_dict, "jackpot_side_step_vnd")),
             (_SIDE_LOW_PATH, side_low, _auto_bet_int(ab_dict, "side_total_low_vnd")),
+            (_MAX_BET_PER_USER_PATH, max_bet, _auto_bet_int(ab_dict, "max_bet_per_user_vnd")),
+            (_ASSIGN_STRATEGY_PATH, assign_s, _auto_bet_int(ab_dict, "assign_strategy")),
         ]
         changed: list[str] = []
         for path, target, prev in writes:
@@ -198,7 +233,10 @@ def run_daily_bet_cap_reset(*, reason: str = "scheduled") -> bool:
         _mark_reset_done(
             cap,
             min_jackpot_vnd=min_jp,
+            jackpot_side_step_vnd=jp_step,
             side_total_low_vnd=side_low,
+            max_bet_per_user_vnd=max_bet,
+            assign_strategy=assign_s,
         )
         if changed:
             print(
@@ -220,8 +258,12 @@ def worker_daily_bet_cap_reset_loop(*, quiet: bool = False) -> None:
     if not quiet:
         print(
             f"[CAP-RESET] Worker: {_schedule_hour():02d}:{_schedule_minute():02d} "
-            f"giờ VN → cap={_target_cap_vnd():,}, min_jackpot={_target_min_jackpot_vnd():,}, "
-            f"side_total_low={_target_side_total_low_vnd():,}"
+            f"giờ VN → cap={_target_cap_vnd():,}, "
+            f"min_jackpot={_target_min_jackpot_vnd():,}, "
+            f"jackpot_side_step={_target_jackpot_side_step_vnd():,}, "
+            f"side_total_low={_target_side_total_low_vnd():,}, "
+            f"max_bet_per_user={_target_max_bet_per_user_vnd():,}, "
+            f"assign_strategy={_target_assign_strategy()}"
             + (
                 ", auto_bet.enabled=true"
                 if _target_auto_bet_enabled()

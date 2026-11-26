@@ -163,6 +163,48 @@ def _force_relogin_into_session(
     return session
 
 
+def _soft_refresh_session_tokens(
+    account_id: str,
+    session: dict,
+    *,
+    reason: str = "",
+    log_prefix: str | None = None,
+) -> bool:
+    """
+    paymentorderlist báo hết phiên nhưng getBalance vẫn OK → chỉ refresh form-token,
+    không force-login (tránh spam POST /login → «Thất bại» trong khi phiên còn sống).
+    """
+    from xoso66_accounts_db import username_for_log
+    from xoso66_session import bootstrap_prelogin, get_user_balance, persist_session
+
+    aid = str(account_id or session.get("id") or "").strip()
+    u = username_for_log(aid, session)
+    pfx = (log_prefix or "[RÚT]").rstrip()
+    hint = str(reason or "phiên không hợp lệ").strip()
+
+    bal = get_user_balance(session)
+    if not bal.get("ok"):
+        return False
+
+    print(
+        f"{pfx} {u}: {hint} — getBalance vẫn OK, refresh token rồi check lại "
+        f"(không login)…",
+        flush=True,
+    )
+    try:
+        bootstrap_prelogin(session)
+    except Exception as e:
+        print(f"{pfx} {u}: bootstrap token lỗi (bỏ qua): {e}", flush=True)
+    # Probe lại để kéo form-token/cookie mới từ response headers.
+    get_user_balance(session)
+    if aid:
+        try:
+            persist_session(aid, session)
+        except Exception:
+            pass
+    return True
+
+
 def _fetch_withdraw_list_once(
     session: dict,
     *,
@@ -197,7 +239,9 @@ def fetch_recent_withdraw_list(
 ) -> tuple[list[dict[str, Any]], str]:
     """
     Kéo paymentorderlist type=2.
-    Gặp lỗi phiên (vd. «Thông tin phiên không hợp lệ») → login lại 1 lần rồi fetch lại.
+    Gặp lỗi phiên (vd. «Thông tin phiên không hợp lệ»):
+      1) getBalance còn OK → refresh form-token + fetch lại (không login)
+      2) getBalance cũng fail → login lại 1 lần rồi fetch lại
     """
     items, err = _fetch_withdraw_list_once(session, limit=limit, days=days)
     if items or not err or not relogin_on_invalid:
@@ -213,12 +257,23 @@ def fetch_recent_withdraw_list(
     if cool > 0:
         return items, f"{err} (chờ login lại ~{int(cool)}s)"
 
+    _mark_withdraw_relogin(aid)
+    reason = f"API lỗi: {err}"
+
+    # Phiên còn sống (balance OK) → đừng force-login.
+    if _soft_refresh_session_tokens(
+        aid, session, reason=reason, log_prefix=log_prefix
+    ):
+        items2, err2 = _fetch_withdraw_list_once(session, limit=limit, days=days)
+        if items2 or not err2 or not _is_session_invalid_api_error(err2):
+            return items2, err2
+        err = err2 or err
+
     try:
-        _mark_withdraw_relogin(aid)
         _force_relogin_into_session(
             aid,
             session,
-            reason=f"API lỗi: {err}",
+            reason=reason,
             log_prefix=log_prefix,
         )
     except Exception as e:

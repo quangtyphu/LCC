@@ -541,11 +541,26 @@ def execute_mission_claims(
                 flush=True,
             )
         cr = fetch_mission_reward(session, mid, lid)
-        claims.append(cr)
         msg = str(cr.get("msg") or "")
-        from xoso66_account_errors import maybe_mark_account_loi
+        from xoso66_account_errors import (
+            is_http_cf_block_msg,
+            maybe_mark_account_loi,
+            try_recover_http_475_chrome_ui,
+        )
 
-        if maybe_mark_account_loi(aid, msg, source="mission/reward"):
+        # HTTP 475 (CF) → login Chrome UI rồi POST reward lại 1 lần.
+        http_st = int(cr.get("http_status") or 0)
+        if http_st == 475 or is_http_cf_block_msg(msg):
+            if try_recover_http_475_chrome_ui(
+                aid, session=session, source="mission/reward"
+            ):
+                cr = fetch_mission_reward(session, mid, lid)
+                msg = str(cr.get("msg") or "")
+
+        claims.append(cr)
+        if maybe_mark_account_loi(
+            aid, msg, source="mission/reward", session=session
+        ):
             break
         _print_mission_claim_result(
             log_prefix=log_prefix,

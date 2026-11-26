@@ -44,6 +44,17 @@ def min_jackpot_vnd(cfg: dict) -> float:
     return float(_auto_bet_cfg(cfg).get("min_jackpot_vnd") or 0)
 
 
+def jackpot_meets_min(cfg: dict) -> bool:
+    """
+    True nếu được mở WS player / nạp-fill / bù Đang Chơi theo ngưỡng hũ.
+    min_jackpot_vnd <= 0 → không lọc. So sánh qua pick_best_jackpot_game
+    (đã gồm jackpot_compare_vnd, TX × 80%).
+    """
+    if min_jackpot_vnd(cfg) <= 0:
+        return True
+    return pick_best_jackpot_game(cfg) is not None
+
+
 def side_total_by_jackpot_enabled(cfg: dict) -> bool:
     """0 = tắt (cố định side_total_low_vnd); 1 = bật cược tăng theo bậc hũ."""
     raw = _auto_bet_cfg(cfg).get("side_total_by_jackpot_enabled", 0)
@@ -253,6 +264,12 @@ def sync_auto_bet_jackpot_gate(
                     f"(≥ {min_jp:,.0f} VND)",
                     flush=True,
                 )
+                try:
+                    from xoso66_minigame_ws_worker import schedule_ws_pool_resync_check
+
+                    schedule_ws_pool_resync_check()
+                except Exception:
+                    pass
             elif switched:
                 print(
                     f"{prefix} Đổi game theo hũ → {best.game_name} "

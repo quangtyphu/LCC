@@ -22,7 +22,7 @@ _DIR = Path(__file__).resolve().parent
 DEPOSIT_CACHE_FILE = _DIR / "data" / "deposit_pending_cache.json"
 DEFAULT_AMOUNT_VND = 1_000_000
 DEPOSIT_CACHE_DELAY_SEC = 15 * 60
-DEPOSIT_QUEUE_INTERVAL_SEC = 0
+DEPOSIT_QUEUE_INTERVAL_SEC = 10  # Khoảng cách giữa 2 lần lấy lệnh nạp
 
 _deposit_queue: Queue = Queue()
 _worker_thread: threading.Thread | None = None
@@ -35,8 +35,6 @@ _deposit_reserved: set[str] = set()
 _deposit_reserved_lock = threading.Lock()
 _last_deposit_time = 0.0
 _last_deposit_lock = threading.Lock()
-
-
 def _auto_deposit_cfg() -> dict:
     from xoso66_config_util import load_config
 
@@ -207,10 +205,126 @@ def _deposit_blocked_by_cache_or_db(account_id: str) -> bool:
     return False
 
 
+def note_deposit_create_api_result(
+    account_id: str,
+    *,
+    ok: bool,
+    proxy_error: bool = False,
+    amount: int = 0,
+    error: str = "",
+) -> str | None:
+    """
+    Kết quả lấy lệnh nạp API (CREATE-DEPOSIT).
+    Fail (không phải proxy) → ghi row «Thất Bại» vào lịch sử nạp.
+    Đủ số lệnh thất bại liên tục → set CMS «Khoá Nạp».
+    Thành công / proxy chết → không ghi fail. Trả lý do nếu vừa khoá, else None.
+    """
+    aid = str(account_id or "").strip()
+    if not aid:
+        return None
+    if ok or proxy_error:
+        return None
+
+    from xoso66_accounts_db import (
+        STATUS_KHOA_NAP,
+        get_account,
+        set_account_status,
+        username_for_log,
+    )
+    from xoso66_deposit_orders_db import (
+        CONSECUTIVE_DEPOSIT_FAIL_LOCK,
+        DEPOSIT_FAIL_STATUS,
+        consecutive_deposit_failures,
+        create_deposit_order_row,
+    )
+
+    row = get_account(aid)
+    user = username_for_log(aid, row)
+    err = str(error or "CREATE-DEPOSIT thất bại").strip() or "CREATE-DEPOSIT thất bại"
+    amt = int(amount or 0)
+    if amt <= 0:
+        try:
+            ad = _auto_deposit_cfg()
+            amt = int(ad.get("amount_vnd") or DEFAULT_AMOUNT_VND)
+        except Exception:
+            amt = int(DEFAULT_AMOUNT_VND)
+
+    oid = create_deposit_order_row(
+        account_id=aid,
+        username=user if user != "?" else "",
+        amount=amt,
+        status=DEPOSIT_FAIL_STATUS,
+        order_placed_at_ms=int(time.time() * 1000),
+        error_message=err,
+    )
+    print(
+        f"[CREATE-DEPOSIT] #{oid} [{user}] {amt:,}đ — ghi lịch sử {DEPOSIT_FAIL_STATUS}: {err}",
+        flush=True,
+    )
+
+    n = consecutive_deposit_failures(aid)
+    if n < CONSECUTIVE_DEPOSIT_FAIL_LOCK:
+        return None
+
+    reason = f"{n} lần lấy lệnh nạp API thất bại liên tục"
+    if set_account_status(aid, STATUS_KHOA_NAP, reason=reason):
+        print(
+            f"[NẠP] {user} — {n} lệnh thất bại liên tục → Khoá Nạp",
+            flush=True,
+        )
+    else:
+        print(
+            f"[NẠP] {user} — chặn lấy lệnh nạp ({n} lần API fail)",
+            flush=True,
+        )
+    return f"{reason} → Khoá Nạp"
+
+
+def maybe_unlock_khoa_nap_after_success(account_id: str) -> bool:
+    """
+    CMS đổi lệnh → «Thành Công»: nếu acc «Khoá Nạp» và chuỗi fail đã đứt
+    → mở khoá về «Hết Tiền» để lấy lệnh nạp tiếp.
+    """
+    aid = str(account_id or "").strip()
+    if not aid:
+        return False
+    from xoso66_accounts_db import (
+        STATUS_HET_TIEN,
+        STATUS_KHOA_NAP,
+        get_account,
+        set_account_status,
+        username_for_log,
+    )
+    from xoso66_deposit_orders_db import (
+        CONSECUTIVE_DEPOSIT_FAIL_LOCK,
+        consecutive_deposit_failures,
+    )
+
+    row = get_account(aid)
+    if not row or str(row.get("status") or "").strip() != STATUS_KHOA_NAP:
+        return False
+    n = consecutive_deposit_failures(aid)
+    if n >= CONSECUTIVE_DEPOSIT_FAIL_LOCK:
+        return False
+    if set_account_status(
+        aid,
+        STATUS_HET_TIEN,
+        reason="lệnh nạp → Thành Công — mở khoá nạp",
+    ):
+        print(
+            f"[NẠP] {username_for_log(aid, row)} — mở Khoá Nạp → Hết Tiền "
+            f"(chuỗi fail còn {n})",
+            flush=True,
+        )
+        return True
+    return False
+
+
 def _lock_deposit_if_consecutive_failures(account_id: str) -> str | None:
     """
-    Trước khi lấy lệnh nạp: nếu đã có ≥2 lệnh thất bại liên tục
-    (thất bại = không «Thành Công») → set CMS «Khoá Nạp» và chặn lấy lệnh.
+    Trước khi lấy lệnh nạp: nếu đã «Khoá Nạp» hoặc ≥2 lệnh thất bại liên tục
+    (thất bại = không «Thành Công», kể cả fail CREATE-DEPOSIT đã ghi DB)
+    → set CMS «Khoá Nạp» và chặn lấy lệnh.
     Trả lý do chặn, hoặc None nếu được phép.
     """
     aid = str(account_id or "").strip()
@@ -230,6 +344,7 @@ def _lock_deposit_if_consecutive_failures(account_id: str) -> str | None:
     row = get_account(aid)
     if row and str(row.get("status") or "").strip() == STATUS_KHOA_NAP:
         return "CMS Khoá Nạp — không lấy lệnh nạp"
+
     n = consecutive_deposit_failures(aid)
     if n < CONSECUTIVE_DEPOSIT_FAIL_LOCK:
         return None
@@ -339,7 +454,7 @@ def _deposit_queue_interval_sec() -> float:
 
 
 def _wait_deposit_slot() -> None:
-    """Chờ giữa hai lệnh nạp (mặc định 0 — không delay như LC79)."""
+    """Chờ giữa hai lần lấy lệnh nạp (mặc định 10s, giống LC79)."""
     interval = _deposit_queue_interval_sec()
     if interval <= 0:
         return

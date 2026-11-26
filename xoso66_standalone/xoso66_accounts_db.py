@@ -41,6 +41,8 @@ CMS_COLUMNS = (
     "vip_progress",
     "daily_bet_total",
     "daily_bet_day",
+    "yesterday_bet_total",
+    "yesterday_bet_day",
     "created_at",
     "updated_at",
 )
@@ -255,6 +257,17 @@ def _migrate_accounts_schema(conn: sqlite3.Connection) -> None:
     if need_base_url and "base_url" not in _account_table_columns(conn):
         conn.execute(
             "ALTER TABLE accounts ADD COLUMN base_url "
+            "TEXT NOT NULL DEFAULT ''"
+        )
+    cols = _account_table_columns(conn)
+    if "yesterday_bet_total" not in cols:
+        conn.execute(
+            "ALTER TABLE accounts ADD COLUMN yesterday_bet_total "
+            "REAL NOT NULL DEFAULT 0"
+        )
+    if "yesterday_bet_day" not in cols:
+        conn.execute(
+            "ALTER TABLE accounts ADD COLUMN yesterday_bet_day "
             "TEXT NOT NULL DEFAULT ''"
         )
 
@@ -530,6 +543,27 @@ def daily_bet_today_vnd(row: dict[str, Any]) -> float:
     return float(row.get("daily_bet_total") or 0)
 
 
+def _yesterday_str() -> str:
+    from datetime import timedelta
+
+    from xoso66_time_util import today_vn
+
+    return (today_vn() - timedelta(days=1)).isoformat()
+
+
+def daily_bet_yesterday_vnd(row: dict[str, Any]) -> float:
+    """
+    Cược hôm qua VN: ưu tiên snapshot yesterday_bet_*;
+    fallback nếu daily_bet_* còn tag ngày hôm qua.
+    """
+    y = _yesterday_str()
+    if str(row.get("yesterday_bet_day") or "") == y:
+        return float(row.get("yesterday_bet_total") or 0)
+    if str(row.get("daily_bet_day") or "") == y:
+        return float(row.get("daily_bet_total") or 0)
+    return 0.0
+
+
 def list_accounts_by_status_sorted_by_balance(
     status: str,
     *,
@@ -593,6 +627,8 @@ def _defaults(payload: dict[str, Any], *, new_id: str | None = None) -> dict[str
         "vip_progress": int(payload.get("vip_progress") or 0),
         "daily_bet_total": float(payload.get("daily_bet_total") or 0),
         "daily_bet_day": str(payload.get("daily_bet_day") or ""),
+        "yesterday_bet_total": float(payload.get("yesterday_bet_total") or 0),
+        "yesterday_bet_day": str(payload.get("yesterday_bet_day") or ""),
         "session_json": payload.get("session_json") if isinstance(payload.get("session_json"), dict) else {},
         "provision_log": payload.get("provision_log") if isinstance(payload.get("provision_log"), list) else [],
         "created_at": str(payload.get("created_at") or now),

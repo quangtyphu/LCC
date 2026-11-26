@@ -31,7 +31,7 @@ from xoso66_paths import apply_default_env
 apply_default_env()
 
 from xoso66_accounts_db import (  # noqa: E402
-    STATUS_DANG_CHOI,
+    STATUS_DU_NGAY,
     get_account,
     get_account_by_username,
     set_account_status,
@@ -125,7 +125,7 @@ def wait_chrome_closed(proc, *, poll_sec: float = 0.5) -> None:
 
 
 def sync_after_manual_login(account_id: str, profile_dir: Path) -> dict:
-    """Đọc cookie profile sau khi đóng Chrome → getBalance → Đang Chơi (retry nếu phiên chưa ăn)."""
+    """Đọc cookie profile sau khi đóng Chrome → getBalance → Đủ ngày (retry nếu phiên chưa ăn)."""
     from urllib.parse import urlparse
 
     from xoso66_chrome_profile import read_profile_cookies_after_close, warm_session_from_profile
@@ -178,9 +178,9 @@ def sync_after_manual_login(account_id: str, profile_dir: Path) -> dict:
             persist_session(aid, sess)
             refresh_account_balance_to_db(aid, sess, refresh=True)
             row = get_account(aid) or {}
-            if str(row.get("status") or "").strip() != STATUS_DANG_CHOI:
+            if str(row.get("status") or "").strip() != STATUS_DU_NGAY:
                 set_account_status(
-                    aid, STATUS_DANG_CHOI, reason="Sync Chrome sau login (không CDP)"
+                    aid, STATUS_DU_NGAY, reason="Sync Chrome sau login (không CDP)"
                 )
             return {
                 "ok": True,

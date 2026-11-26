@@ -1068,6 +1068,109 @@ def sum_completed_amounts_all() -> dict[str, float]:
     }
 
 
+_DEPOSIT_DAY_CACHE: dict[str, Any] = {
+    "day": "",
+    "ts": 0.0,
+    "map": {},
+}
+_DEPOSIT_DAY_TTL_SEC = 30.0
+
+
+def deposit_by_day_by_account(
+    day: str | None = None, *, force: bool = False
+) -> dict[str, float]:
+    """
+    Tổng nạp Hoàn tất (order_type=1, status=1) theo account_id trong 1 ngày VN.
+    day: YYYY-MM-DD; mặc định hôm nay VN. Cache ngắn theo ngày.
+    """
+    import time
+
+    from xoso66_time_util import today_vn_str, vn_day_bounds_ms
+
+    day_s = str(day or "").strip()[:10] or today_vn_str()
+    now = time.monotonic()
+    if (
+        not force
+        and _DEPOSIT_DAY_CACHE.get("day") == day_s
+        and (now - float(_DEPOSIT_DAY_CACHE.get("ts") or 0)) < _DEPOSIT_DAY_TTL_SEC
+        and isinstance(_DEPOSIT_DAY_CACHE.get("map"), dict)
+    ):
+        return dict(_DEPOSIT_DAY_CACHE["map"])
+
+    start_ms, end_ms = vn_day_bounds_ms(day_s)
+    with db_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT account_id, COALESCE(SUM(true_amount), 0) AS deposit_day
+            FROM payment_orders
+            WHERE status = 1
+              AND order_type = 1
+              AND create_time_ms >= ?
+              AND create_time_ms <= ?
+            GROUP BY account_id
+            """,
+            (start_ms, end_ms),
+        ).fetchall()
+    out: dict[str, float] = {}
+    for r in rows:
+        aid = str(r["account_id"] or "").strip()
+        if aid:
+            out[aid] = float(r["deposit_day"] or 0)
+    _DEPOSIT_DAY_CACHE["day"] = day_s
+    _DEPOSIT_DAY_CACHE["ts"] = now
+    _DEPOSIT_DAY_CACHE["map"] = out
+    return dict(out)
+
+
+def deposit_today_by_account(*, force: bool = False) -> dict[str, float]:
+    """Tổng nạp Hoàn tất theo account_id trong ngày VN hiện tại."""
+    from xoso66_time_util import today_vn_str
+
+    return deposit_by_day_by_account(today_vn_str(), force=force)
+
+
+def deposit_yesterday_by_account(*, force: bool = False) -> dict[str, float]:
+    """Tổng nạp Hoàn tất theo account_id trong ngày VN hôm qua."""
+    from datetime import timedelta
+
+    from xoso66_time_util import today_vn
+
+    y = (today_vn() - timedelta(days=1)).isoformat()
+    return deposit_by_day_by_account(y, force=force)
+
+
+def invalidate_deposit_day_cache() -> None:
+    """Xóa TTL cache nạp-theo-ngày (gọi sau khi ghi đơn nạp mới)."""
+    _DEPOSIT_DAY_CACHE["ts"] = 0.0
+
+
+def deposit_today_vnd(account_id: str, *, force: bool = False) -> float:
+    """
+    Nạp hôm nay VN của 1 account.
+    max(payment_orders Hoàn tất, deposit_orders Đã Nạp/Thành Công) —
+    tránh nạp trùng play_min khi lịch sử game còn lag sau poll.
+    """
+    aid = str(account_id or "").strip()
+    if not aid:
+        return 0.0
+    hist = float(deposit_today_by_account(force=force).get(aid, 0.0) or 0.0)
+    try:
+        from xoso66_deposit_orders_db import local_auto_deposit_today_vnd
+
+        local = float(local_auto_deposit_today_vnd(aid) or 0.0)
+    except Exception:
+        local = 0.0
+    return max(hist, local)
+
+
+def deposit_yesterday_vnd(account_id: str, *, force: bool = False) -> float:
+    """Nạp hôm qua VN của 1 account (0 nếu không có đơn)."""
+    aid = str(account_id or "").strip()
+    if not aid:
+        return 0.0
+    return float(deposit_yesterday_by_account(force=force).get(aid, 0.0) or 0.0)
+
+
 def payment_stats(
     account_id: str | None = None,
     *,

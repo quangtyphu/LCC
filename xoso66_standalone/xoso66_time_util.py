@@ -22,6 +22,22 @@ def now_vn() -> datetime:
     return datetime.now(VN_TZ)
 
 
+def vn_day_bounds_ms(day: date | str | None = None) -> tuple[int, int]:
+    """
+    [start_ms, end_ms] inclusive của 1 ngày VN (Asia/Ho_Chi_Minh).
+    day: date hoặc YYYY-MM-DD; mặc định hôm nay VN.
+    """
+    if day is None:
+        d = today_vn()
+    elif isinstance(day, str):
+        d = date.fromisoformat(str(day).strip()[:10])
+    else:
+        d = day
+    start = datetime(d.year, d.month, d.day, 0, 0, 0, 0, tzinfo=VN_TZ)
+    end = datetime(d.year, d.month, d.day, 23, 59, 59, 999000, tzinfo=VN_TZ)
+    return int(start.timestamp() * 1000), int(end.timestamp() * 1000)
+
+
 def vn_hour_in_quiet_range(hour: int, start_hour: int, end_hour: int) -> bool:
     """
     Khung [start_hour, end_hour) giờ VN (0–23).

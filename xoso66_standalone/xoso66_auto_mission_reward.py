@@ -27,6 +27,8 @@ Luồng (mỗi acc / ngày VN):
      Nâng daily_bet_cap trong config không hẹn claim lại.
      claimed_cap ghi theo tiến độ thật (không ghi full config khi mới xong điểm danh).
      Đủ ngày còn room vào lại WS qua fill thường (ws_fill_priority).
+  6. Không đánh done khi chỉ nhận Mini mà 161 còn status=1 / site chưa đủ mốc;
+     sau claim nhận tiếp sign_list+cửa; 161 pending → cho hẹn lại dù claimed_cap.
 """
 
 from __future__ import annotations
@@ -314,10 +316,12 @@ def _claimed_cap_from_progress(
     done_bet: int | float,
     cap_vnd: int,
     force_full: bool = False,
+    daily_161_done: bool = True,
 ) -> int:
     """
     claimed_cap ghi theo tiến độ cược thật — không ghi = full config cap khi mới xong điểm danh (~888k).
     Tránh chặn hẹn Cửa 1 sau này (bug minhhuongkute 03/08).
+    daily_161_done=False: không bump lên full cap (tránh chặn reclaim 161 sau khi chỉ nhận Mini).
     """
     cap = max(0, int(cap_vnd or 0))
     if force_full or cap <= 0:
@@ -331,8 +335,76 @@ def _claimed_cap_from_progress(
     except Exception:
         pass
     if progress >= max(0, cap - step):
-        return cap
+        if daily_161_done:
+            return cap
+        # Còn thiếu 161 — giữ dưới ngưỡng «đã claimed full cap» để Đủ ngày sau còn hẹn lại.
+        return min(cap, max(0, progress if progress < cap else cap - step - 1))
     return min(cap, progress)
+
+
+def _daily_161_is_claimed(status: Any) -> bool:
+    try:
+        return int(status) == 2
+    except (TypeError, ValueError):
+        return False
+
+
+def _daily_161_is_claimable(status: Any) -> bool:
+    from xoso66_daily_mission_check import REWARD_CLAIM_STATUS
+
+    try:
+        return int(status) == REWARD_CLAIM_STATUS
+    except (TypeError, ValueError):
+        return False
+
+
+def _mission_161_pending_today(account_id: str, vn_day: str | None = None) -> bool:
+    """True nếu DB hôm nay 161 chưa nhận (status 0/1) — cho phép reclaim dù queue done."""
+    from xoso66_mission_db import get_mission_snapshot
+
+    day = str(vn_day or today_vn_str())
+    row = get_account(account_id) or {}
+    u = str(row.get("username") or "").strip()
+    if not u:
+        return False
+    snap = get_mission_snapshot(u)
+    if not isinstance(snap, dict):
+        return False
+    if str(snap.get("daily_synced_day") or "") != day:
+        return False
+    st = snap.get("daily_status")
+    try:
+        return int(st) in (0, 1)
+    except (TypeError, ValueError):
+        return False
+
+
+def _followup_claimables(
+    data: dict[str, Any] | None,
+    daily_total: int | float,
+    claimed_keys: set[tuple[int, int]],
+) -> list[dict[str, Any]]:
+    """sign_list (161/Mini) + Cửa còn status=1 sau lần nhận trước — không bỏ sót 161."""
+    from xoso66_daily_mission_check import REWARD_CLAIM_STATUS, collect_tracked_levels
+    from xoso66_task_mission_reward import collect_claimable_task_levels_for_daily
+
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[int, int]] = set(claimed_keys)
+    for x in collect_tracked_levels(data):
+        if x.get("status") != REWARD_CLAIM_STATUS:
+            continue
+        key = (int(x["mission_id"]), int(x["level_id"]))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(x)
+    for x in collect_claimable_task_levels_for_daily(data, daily_total):
+        key = (int(x["mission_id"]), int(x["level_id"]))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(x)
+    return out
 
 
 def _bet_step_vnd() -> int:
@@ -382,16 +454,21 @@ def schedule_mission_claim(account_id: str, *, reason: str = "") -> bool:
             elif phase in ("scheduled", "polling", "reward_retry"):
                 return False
             elif phase == "done":
-                # Đã xong mốc trước (vd 890k điểm danh). Chỉ hẹn lại khi:
-                # chuyển Đủ ngày thật tới mốc cap mới (vd 2690k mini game).
-                if not is_ws_cap:
-                    return False
-                effective_claimed = claimed_cap if claimed_cap > 0 else 900_000
-                if current_cap <= effective_claimed:
-                    return False
-                # Phải đã chơi tới gần cap hiện tại — không reclaim khi mới nâng config.
-                if daily_now < max(0, current_cap - _bet_step_vnd()):
-                    return False
+                # 161 hôm nay chưa nhận (chỉ Mini / site chậm) → cho hẹn lại dù claimed_cap full.
+                pending_161 = _mission_161_pending_today(aid, vn_day)
+                if pending_161:
+                    claimed_cap = 0
+                else:
+                    # Đã xong mốc trước (vd 890k điểm danh). Chỉ hẹn lại khi:
+                    # chuyển Đủ ngày thật tới mốc cap mới (vd 2690k mini game).
+                    if not is_ws_cap:
+                        return False
+                    effective_claimed = claimed_cap if claimed_cap > 0 else 900_000
+                    if current_cap <= effective_claimed:
+                        return False
+                    # Phải đã chơi tới gần cap hiện tại — không reclaim khi mới nâng config.
+                    if daily_now < max(0, current_cap - _bet_step_vnd()):
+                        return False
         items[aid] = _normalize_queue_item(
             aid,
             {
@@ -524,6 +601,63 @@ def _account_balance_vnd(account_id: str, session: dict) -> float:
     return float(row.get("balance") or 0)
 
 
+def _is_cek_p_error(msg: str) -> bool:
+    """Thiếu/không lấy được cek-p (RSA) — cần bootstrap hoặc login lại."""
+    m = str(msg or "").strip().lower()
+    if not m:
+        return False
+    return (
+        "cek-p" in m
+        or "cek_p" in m
+        or "thieu cek_p" in m
+        or "thiếu cek_p" in m
+        or "khong lay duoc cek" in m
+        or "không lấy được cek" in m
+    )
+
+
+def _recover_cek_p_session(account_id: str, session: dict, *, username: str) -> dict:
+    """
+    Lấy lại cek_p: encryptKey/bootstrap trước; vẫn fail thì force login rồi bootstrap.
+    Cập nhật tại chỗ vào `session` (caller giữ cùng object cho claim sau rút).
+    """
+    from xoso66_deposit import fetch_cek_p
+    from xoso66_session import bootstrap_prelogin, ensure_session, persist_session
+
+    aid = str(account_id).strip()
+    session.pop("cek_p", None)
+    session.pop("aes_session_key", None)
+    try:
+        bootstrap_prelogin(session)
+        fetch_cek_p(session)
+        persist_session(aid, session)
+        print(
+            f"[AUTO-MISSION] {username}: đã lấy lại cek_p (encryptKey)",
+            flush=True,
+        )
+        return session
+    except Exception as e1:
+        print(
+            f"[AUTO-MISSION] {username}: cek_p fail — login lại ({e1})",
+            flush=True,
+        )
+
+    fresh = ensure_session(aid, force_login=True)
+    if fresh is not session:
+        session.clear()
+        session.update(fresh)
+    session.pop("cek_p", None)
+    session.pop("aes_session_key", None)
+    bootstrap_prelogin(session)
+    fetch_cek_p(session)
+    persist_session(aid, session)
+    print(
+        f"[AUTO-MISSION] {username}: đã lấy lại cek_p sau login",
+        flush=True,
+    )
+    return session
+
+
 def _maybe_withdraw_before_claim(
     account_id: str,
     session: dict,
@@ -563,8 +697,20 @@ def _maybe_withdraw_before_claim(
     out["skipped"] = False
     out["withdraw_amount"] = amt
     since_ms = int(time.time() * 1000)
+
+    def _do_withdraw() -> dict[str, Any]:
+        return withdraw_for_account(account_id, amt, fund_pwd, verify=True)
+
     try:
-        wr = withdraw_for_account(account_id, amt, fund_pwd, verify=True)
+        try:
+            wr = _do_withdraw()
+        except Exception as e:
+            if not _is_cek_p_error(str(e)):
+                raise
+            print(f"[AUTO-MISSION] {u}: rút lỗi cek_p — thử lấy khóa rồi rút lại", flush=True)
+            session = _recover_cek_p_session(account_id, session, username=u)
+            wr = _do_withdraw()
+
         out["withdraw_ok"] = bool(wr.get("ok"))
         out["withdraw_msg"] = wr.get("msg") or wr.get("reason") or ""
         out["withdraw_raw"] = wr
@@ -890,21 +1036,18 @@ def _run_claim_flow(
                         sync_accounts_daily_bet=sync_accounts_daily_bet,
                         task_levels=task_levels,
                     )
-                    # Cửa có thể vừa mở status=1 sau khi nhận điểm danh — nhận tiếp.
+                    # 161/Mini/Cửa có thể vừa mở status=1 sau lần nhận trước — nhận tiếp.
                     claimed_keys = {
                         (int(c["mission_id"]), int(c["level_id"]))
                         for c in claims
                         if c.get("ok")
                     }
-                    more = [
-                        x
-                        for x in collect_claimable_task_levels_for_daily(
-                            data, daily_total_for_claim
+                    for _round in range(3):
+                        more = _followup_claimables(
+                            data, daily_total_for_claim, claimed_keys
                         )
-                        if (int(x["mission_id"]), int(x["level_id"]))
-                        not in claimed_keys
-                    ]
-                    if more:
+                        if not more:
+                            break
                         more_claims = execute_mission_claims(
                             session,
                             aid,
@@ -914,24 +1057,30 @@ def _run_claim_flow(
                             log_prefix="[AUTO-MISSION]",
                         )
                         claims.extend(more_claims)
+                        for c in more_claims:
+                            if c.get("ok"):
+                                claimed_keys.add(
+                                    (int(c["mission_id"]), int(c["level_id"]))
+                                )
                         if sum(1 for c in more_claims if c.get("ok")) > 0:
                             _sync_balance_to_db(
-                                aid, session, label="sau nhận thưởng cửa"
+                                aid, session, label="sau nhận thưởng tiếp"
                             )
                         rep3 = fetch_mission_list(session)
                         persist_session(aid, session)
-                        if rep3.get("ok"):
-                            data = rep3.get("data") or {}
-                            levels = collect_tracked_levels(data)
-                            task_levels = collect_task_levels_from_data(data)
-                            persist_mission_state(
-                                u,
-                                aid,
-                                levels,
-                                phase="after_claim",
-                                sync_accounts_daily_bet=sync_accounts_daily_bet,
-                                task_levels=task_levels,
-                            )
+                        if not rep3.get("ok"):
+                            break
+                        data = rep3.get("data") or {}
+                        levels = collect_tracked_levels(data)
+                        task_levels = collect_task_levels_from_data(data)
+                        persist_mission_state(
+                            u,
+                            aid,
+                            levels,
+                            phase="after_claim",
+                            sync_accounts_daily_bet=sync_accounts_daily_bet,
+                            task_levels=task_levels,
+                        )
             else:
                 claim_blocked_by_withdraw = True
                 from xoso66_payment_history_db import latest_unresolved_withdraw_submission
@@ -1016,11 +1165,24 @@ def _manual_poll_interval_sec() -> float:
 
 
 def _manual_claim_should_stop(result: dict[str, Any]) -> bool:
+    """True = dừng poll. Không dừng sớm khi mới nhận Mini mà 161 còn pending."""
     if not result.get("ok"):
         return True
-    if int(result.get("claims_ok") or 0) > 0:
-        return True
     if result.get("high_balance_skip") or result.get("claim_blocked_by_withdraw"):
+        return True
+    st_161 = result.get("daily_161_status")
+    if _daily_161_is_claimable(st_161):
+        return False
+    from xoso66_daily_mission_check import needs_daily_161_bet_poll
+
+    if needs_daily_161_bet_poll(
+        int(result.get("done_bet_money") or 0),
+        int(result.get("daily_bet_total") or 0),
+        bet_target=int(result.get("daily_161_bet_target") or 0),
+        status=st_161,
+    ):
+        return False
+    if int(result.get("claims_ok") or 0) > 0:
         return True
     if int(result.get("claimable_count") or 0) > 0:
         return True
@@ -1063,6 +1225,17 @@ def _manual_claim_with_poll(
     needs_poll = False
     force_synced = False
 
+    def _still_need_161(res: dict[str, Any]) -> bool:
+        st = res.get("daily_161_status")
+        if _daily_161_is_claimable(st):
+            return True
+        return needs_daily_161_bet_poll(
+            int(res.get("done_bet_money") or 0),
+            int(res.get("daily_bet_total") or 0),
+            bet_target=int(res.get("daily_161_bet_target") or 0),
+            status=st,
+        )
+
     result = _run_claim_flow(
         aid,
         do_claim=do_claim,
@@ -1075,19 +1248,24 @@ def _manual_claim_with_poll(
     daily_total = int(result.get("daily_bet_total") or 0)
     bet_target = int(result.get("daily_161_bet_target") or 0)
     st_161 = result.get("daily_161_status")
-    if not needs_daily_161_bet_poll(
-        done_bet, daily_total, bet_target=bet_target, status=st_161
-    ):
+    if not _still_need_161(result):
         return _enrich_manual_claim_result(result, poll_attempts=poll_attempts)
 
     needs_poll = True
     max_poll = _manual_poll_max()
     interval = _manual_poll_interval_sec()
-    print(
-        f"[AUTO-MISSION] {u}: Ck poll — done_bet {done_bet:,} < mốc {bet_target:,} "
-        f"(DB {daily_total:,}) ({max_poll} lần, mỗi {interval:.0f}s)",
-        flush=True,
-    )
+    if _daily_161_is_claimable(st_161):
+        print(
+            f"[AUTO-MISSION] {u}: Ck poll — 161 còn status=1 "
+            f"({max_poll} lần, mỗi {interval:.0f}s)",
+            flush=True,
+        )
+    else:
+        print(
+            f"[AUTO-MISSION] {u}: Ck poll — done_bet {done_bet:,} < mốc {bet_target:,} "
+            f"(DB {daily_total:,}) ({max_poll} lần, mỗi {interval:.0f}s)",
+            flush=True,
+        )
 
     while poll_attempts < max_poll:
         if stopping():
@@ -1106,9 +1284,7 @@ def _manual_claim_with_poll(
         daily_total = int(result.get("daily_bet_total") or 0)
         bet_target = int(result.get("daily_161_bet_target") or 0)
         st_161 = result.get("daily_161_status")
-        if not needs_daily_161_bet_poll(
-            done_bet, daily_total, bet_target=bet_target, status=st_161
-        ):
+        if not _still_need_161(result):
             break
 
     if needs_daily_161_bet_poll(
@@ -1201,8 +1377,14 @@ def _try_finish_after_claims(
     cap_vnd = int(result.get("cap_vnd") or _daily_bet_cap_vnd())
     task_need_poll = bool(result.get("task_need_poll"))
     task_poll_detail = str(result.get("task_poll_detail") or "")
+    bet_target_161 = int(result.get("daily_161_bet_target") or 0)
+    st_161 = result.get("daily_161_status")
+    daily_161_done = _daily_161_is_claimed(st_161)
     progress_cap = _claimed_cap_from_progress(
-        daily_total=daily_total, done_bet=done_bet, cap_vnd=cap_vnd
+        daily_total=daily_total,
+        done_bet=done_bet,
+        cap_vnd=cap_vnd,
+        daily_161_done=daily_161_done,
     )
 
     for c in claims:
@@ -1253,10 +1435,6 @@ def _try_finish_after_claims(
         return True
 
     if only_retry:
-        _mark_queue_done(aid, claimed_cap_vnd=progress_cap)
-        return True
-
-    if had_claimable and claims_ok > 0 and not task_need_poll:
         _mark_queue_done(aid, claimed_cap_vnd=progress_cap)
         return True
 
@@ -1314,8 +1492,40 @@ def _try_finish_after_claims(
 
     from xoso66_daily_mission_check import needs_daily_161_bet_poll
 
-    bet_target_161 = int(result.get("daily_161_bet_target") or 0)
-    st_161 = result.get("daily_161_status")
+    # 161 còn status=1 — chưa nhận điểm danh (vd chỉ nhận Mini xong).
+    if _daily_161_is_claimable(st_161):
+        if after_poll_exhausted:
+            print(
+                f"[AUTO-MISSION] {u}: dừng — 161 vẫn status=1 sau poll "
+                f"(đã nhận {claims_ok} mức khác)",
+                flush=True,
+            )
+            _mark_queue_done(
+                aid,
+                last_error="161 còn status=1 sau poll",
+                claimed_cap_vnd=progress_cap,
+            )
+            return True
+        if poll_count >= _poll_max_attempts():
+            print(
+                f"[AUTO-MISSION] {u}: hết {poll_count}/{_poll_max_attempts()} poll — "
+                "161 còn status=1, giữ claimed_cap thấp để Đủ ngày sau nhận lại",
+                flush=True,
+            )
+            _mark_queue_done(
+                aid,
+                last_error=f"161 status=1 sau {poll_count} poll",
+                claimed_cap_vnd=progress_cap,
+            )
+            return True
+        _reschedule_poll(
+            aid,
+            poll_count,
+            f"161 còn status=1 — nhận Điểm Danh Ngày "
+            f"(đã ok {claims_ok} mức khác)",
+        )
+        return True
+
     if needs_daily_161_bet_poll(
         done_bet, daily_total, bet_target=bet_target_161, status=st_161
     ):

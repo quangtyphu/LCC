@@ -5,7 +5,8 @@
 Mỗi chu kỳ:
   1. Lấy acc theo 3 status
   2. getBalance → cập nhật DB (tin số dư API)
-  3. Nếu số dư thực tế < số dư DB và chênh lệch > ngưỡng → Telegram + gọi
+  3. HTTP 475 → login lại Chrome UI rồi getBalance lại (giữ status cũ)
+  4. Nếu số dư thực tế < số dư DB và chênh lệch > ngưỡng → Telegram + gọi
 """
 
 from __future__ import annotations
@@ -72,6 +73,41 @@ def _fmt_vnd(v: float) -> str:
     return f"{v:,.0f}"
 
 
+def _fail_is_http_475(rep: dict[str, Any]) -> bool:
+    """True nếu getBalance fail do Cloudflare HTTP 475."""
+    hs = rep.get("http_status")
+    try:
+        if int(hs) == 475:
+            return True
+    except (TypeError, ValueError):
+        pass
+    err = str(rep.get("error") or "").strip().lower()
+    if not err:
+        return False
+    if err in ("475", "http 475"):
+        return True
+    return "http 475" in err
+
+
+def _restore_status_after_relogin(account_id: str, prev_status: str) -> None:
+    """Chrome login có thể đổi status — giữ nguyên status trước khi reconcile."""
+    want = str(prev_status or "").strip()
+    if not want:
+        return
+    row = get_account(account_id) or {}
+    cur = str(row.get("status") or "").strip()
+    if cur == want:
+        return
+    from xoso66_accounts_db import set_account_status
+
+    set_account_status(
+        account_id,
+        want,
+        reason="BALANCE-RECONCILE giữ status sau login 475",
+        quiet=True,
+    )
+
+
 def _reconcile_one(account_id: str, *, cfg: dict | None) -> dict[str, Any]:
     aid = str(account_id).strip()
     row = get_account(aid) or {}
@@ -86,6 +122,30 @@ def _reconcile_one(account_id: str, *, cfg: dict | None) -> dict[str, Any]:
         from xoso66_session import refresh_account_balance_to_db
 
         rep = refresh_account_balance_to_db(aid, refresh=True)
+        # HTTP 475 (CF) → login lại Chrome UI rồi check balance lần nữa.
+        if not rep.get("ok") and _fail_is_http_475(rep):
+            from xoso66_account_errors import try_recover_http_475_chrome_ui
+
+            print(
+                f"[BALANCE-RECONCILE] {user}: HTTP 475 — login lại rồi check lại…",
+                flush=True,
+            )
+            recovered = try_recover_http_475_chrome_ui(
+                aid, source="BALANCE-RECONCILE"
+            )
+            if recovered:
+                _restore_status_after_relogin(aid, status)
+                rep = refresh_account_balance_to_db(aid, refresh=True)
+                if rep.get("ok"):
+                    print(
+                        f"[BALANCE-RECONCILE] {user}: login 475 OK — getBalance lại thành công",
+                        flush=True,
+                    )
+            else:
+                print(
+                    f"[BALANCE-RECONCILE] {user}: login 475 thất bại",
+                    flush=True,
+                )
     except Exception as e:
         return {
             "ok": False,
@@ -105,6 +165,7 @@ def _reconcile_one(account_id: str, *, cfg: dict | None) -> dict[str, Any]:
             "status": status,
             "db_balance": db_balance,
             "error": str(rep.get("error") or "getBalance thất bại"),
+            "http_status": rep.get("http_status"),
             "dropped": False,
         }
 

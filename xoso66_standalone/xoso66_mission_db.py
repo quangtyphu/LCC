@@ -12,11 +12,11 @@ status: 0 = chưa đủ ĐK, 1 = được nhận, 2 = đã nhận.
 from __future__ import annotations
 
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from xoso66_accounts_db import DB_PATH, db_conn, init_db, set_daily_bet_from_mission_api
-from xoso66_time_util import VN_TZ, today_vn_str
+from xoso66_time_util import VN_TZ, today_vn, today_vn_str
 
 SIGN_ID_DAILY = 22
 SIGN_ID_MINI = 17
@@ -67,6 +67,8 @@ CREATE TABLE IF NOT EXISTS account_missions (
     cua2_status INTEGER,
     cua2_done_bet INTEGER NOT NULL DEFAULT 0,
     cua_synced_day TEXT NOT NULL DEFAULT '',
+    mini_last_claim_vn_day TEXT NOT NULL DEFAULT '',
+    mini_last_claim_day INTEGER NOT NULL DEFAULT 0,
     synced_at TEXT NOT NULL
 )
 """
@@ -82,6 +84,8 @@ _CUA_MIGRATE_COLS: tuple[tuple[str, str], ...] = (
     ("cua2_status", "INTEGER"),
     ("cua2_done_bet", "INTEGER NOT NULL DEFAULT 0"),
     ("cua_synced_day", "TEXT NOT NULL DEFAULT ''"),
+    ("mini_last_claim_vn_day", "TEXT NOT NULL DEFAULT ''"),
+    ("mini_last_claim_day", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 
@@ -95,6 +99,55 @@ def _migrate_mission_columns(conn: sqlite3.Connection) -> None:
     for name, decl in _CUA_MIGRATE_COLS:
         if name not in cols:
             conn.execute(f"ALTER TABLE account_missions ADD COLUMN {name} {decl}")
+
+
+def _mini_day_statuses(snapshot: dict[str, Any] | None) -> list[int | None]:
+    if not snapshot:
+        return [None] * 7
+    out: list[int | None] = []
+    for i in range(1, 8):
+        st = snapshot.get(f"mini_day{i}_status")
+        if st is None or st == "":
+            out.append(None)
+            continue
+        try:
+            out.append(int(st))
+        except (TypeError, ValueError):
+            out.append(None)
+    return out
+
+
+def _mini_contiguous_claimed_prefix(day_statuses: list[int | None]) -> int:
+    """Số ngày ✓ liên tiếp từ D1. ✓ lẻ sau khoảng trống = đứt chuỗi cũ."""
+    n = 0
+    for st in day_statuses:
+        if st == 2:
+            n += 1
+        else:
+            break
+    return n
+
+
+def _mini_resolve_last_claim(
+    prev: dict[str, Any] | None,
+    new_statuses: list[int | None],
+) -> tuple[int, str]:
+    """
+    Khi thấy ngày N: status → 2 thì lưu (N, hôm nay VN).
+    Không đổi thì giữ giá trị cũ.
+    """
+    today = today_vn_str()
+    prev_n = int((prev or {}).get("mini_last_claim_day") or 0)
+    prev_d = str((prev or {}).get("mini_last_claim_vn_day") or "").strip()
+    old_statuses = _mini_day_statuses(prev)
+    claimed_day = 0
+    for i, new_st in enumerate(new_statuses):
+        old_st = old_statuses[i] if i < len(old_statuses) else None
+        if new_st == 2 and old_st != 2:
+            claimed_day = i + 1  # ngày cuối cùng vừa chuyển → 2
+    if claimed_day > 0:
+        return claimed_day, today
+    return prev_n, prev_d
 
 
 def init_mission_table(conn: sqlite3.Connection | None = None) -> None:
@@ -286,8 +339,30 @@ def upsert_mission_snapshot(
     snap = build_mission_snapshot(
         username, account_id, levels, task_levels=task_levels
     )
+    new_statuses = [_st_i for _st_i in (
+        snap.get(f"mini_day{i}_status") for i in range(1, 8)
+    )]
+    # Normalize to int|None for claim-day detection
+    norm_statuses: list[int | None] = []
+    for st in new_statuses:
+        if st is None or st == "":
+            norm_statuses.append(None)
+        else:
+            try:
+                norm_statuses.append(int(st))
+            except (TypeError, ValueError):
+                norm_statuses.append(None)
+
     with db_conn() as conn:
         init_mission_table(conn)
+        prev_row = conn.execute(
+            "SELECT * FROM account_missions WHERE username = ? COLLATE NOCASE",
+            (snap["username"],),
+        ).fetchone()
+        prev = dict(prev_row) if prev_row else None
+        claim_n, claim_d = _mini_resolve_last_claim(prev, norm_statuses)
+        snap["mini_last_claim_day"] = int(claim_n or 0)
+        snap["mini_last_claim_vn_day"] = str(claim_d or "")
         # Có task_levels (kể cả rỗng sau parse) → ghi cua_*; None = giữ cột cũ trên CONFLICT.
         update_cua = task_levels is not None
         cua_set = ""
@@ -318,6 +393,8 @@ def upsert_mission_snapshot(
                 cua1_bet_target, cua1_level_id, cua1_status, cua1_done_bet,
                 cua2_bet_target, cua2_level_id, cua2_status, cua2_done_bet,
                 cua_synced_day,
+                mini_last_claim_vn_day,
+                mini_last_claim_day,
                 synced_at
             ) VALUES (
                 ?, ?,
@@ -330,6 +407,7 @@ def upsert_mission_snapshot(
                 ?, ?, ?, ?,
                 ?, ?, ?, ?,
                 ?,
+                ?, ?,
                 ?
             )
             ON CONFLICT(username) DO UPDATE SET
@@ -358,6 +436,8 @@ def upsert_mission_snapshot(
                 mini_day6_done_bet=excluded.mini_day6_done_bet,
                 mini_day7_done_bet=excluded.mini_day7_done_bet,
                 {cua_set}
+                mini_last_claim_vn_day=excluded.mini_last_claim_vn_day,
+                mini_last_claim_day=excluded.mini_last_claim_day,
                 synced_at=excluded.synced_at
             """,
             (
@@ -398,6 +478,8 @@ def upsert_mission_snapshot(
                 snap["cua2_status"],
                 snap["cua2_done_bet"],
                 snap["cua_synced_day"],
+                snap["mini_last_claim_vn_day"],
+                snap["mini_last_claim_day"],
                 snap["synced_at"],
             ),
         )
@@ -598,16 +680,48 @@ def _daily_161_effective(snapshot: dict[str, Any]) -> tuple[Any, int]:
     return st, done_bet
 
 
-def _mini_day_badge(day: int, status: Any) -> dict[str, Any]:
+def _mini_day_badge(
+    day: int,
+    status: Any,
+    *,
+    orphan: bool = False,
+    today_wait: bool = False,
+) -> dict[str, Any]:
     """Một ngày trong chuỗi 7 ngày MINI GAME."""
+    # Hôm nay chưa nhận — ưu tiên đỏ kể cả khi API chưa có status ngày đó.
+    if today_wait:
+        if status is None or status == "":
+            st = 0
+        else:
+            try:
+                st = int(status)
+            except (TypeError, ValueError):
+                st = 0
+        if st != 2:
+            return {
+                "day": day,
+                "status": st,
+                "label": "!" if st == 1 else "○",
+                "css": "mini-claim" if st == 1 else "mini-today-wait",
+                "orphan": False,
+            }
     if status is None:
-        return {"day": day, "status": None, "label": "—", "css": "mini-none"}
+        return {"day": day, "status": None, "label": "—", "css": "mini-none", "orphan": False}
     st = int(status)
     if st == 2:
-        return {"day": day, "status": st, "label": "✓", "css": "mini-done"}
+        if orphan:
+            # ✓ lẻ sau đứt chuỗi — không phải hôm nay
+            return {
+                "day": day,
+                "status": st,
+                "label": "cũ",
+                "css": "mini-orphan",
+                "orphan": True,
+            }
+        return {"day": day, "status": st, "label": "✓", "css": "mini-done", "orphan": False}
     if st == 1:
-        return {"day": day, "status": st, "label": "!", "css": "mini-claim"}
-    return {"day": day, "status": st, "label": "○", "css": "mini-pending"}
+        return {"day": day, "status": st, "label": "!", "css": "mini-claim", "orphan": False}
+    return {"day": day, "status": st, "label": "○", "css": "mini-pending", "orphan": False}
 
 
 def _cua_synced_today(snapshot: dict[str, Any]) -> bool:
@@ -657,8 +771,13 @@ def mission_cms_fields(snapshot: dict[str, Any] | None) -> dict[str, Any]:
             "daily_161_label": "—",
             "daily_161_done_bet": 0,
             "mini_current_day": 0,
+            "mini_current_status": None,
+            "mini_can_claim": 0,
             "mini_current_label": "—",
             "mini_week_days": [],
+            "mini_claimed_today": False,
+            "mini_last_claim_day": 0,
+            "mini_last_claim_vn_day": None,
             "cua1_bet_target": 2_688_000,
             "cua1_status": None,
             "cua1_label": "—",
@@ -673,28 +792,89 @@ def mission_cms_fields(snapshot: dict[str, Any] | None) -> dict[str, Any]:
         }
 
     st, done_bet = _daily_161_effective(snapshot)
-    current_day = int(snapshot.get("mini_current_day") or 0)
-    day_statuses = [
-        snapshot.get(f"mini_day{i}_status") for i in range(1, 8)
-    ]
-    badges = [_mini_day_badge(i, day_statuses[i - 1]) for i in range(1, 8)]
+    api_current = int(snapshot.get("mini_current_day") or 0)
+    day_statuses = _mini_day_statuses(snapshot)
 
-    if current_day <= 0:
-        mini_label = "—"
-    elif all(s == 2 for s in day_statuses if s is not None) and all(
-        s is not None for s in day_statuses
-    ):
-        mini_label = "Đủ 7 ngày"
-    else:
-        cur_st = snapshot.get("mini_current_status")
-        if cur_st == 1:
-            mini_label = f"Ngày {current_day} · được nhận"
-        elif cur_st == 0:
-            mini_label = f"Ngày {current_day} · chưa đủ"
-        elif cur_st == 2 and current_day < 7:
-            mini_label = f"Ngày {current_day + 1}"
+    cur_st_raw = snapshot.get("mini_current_status")
+    try:
+        cur_st = int(cur_st_raw) if cur_st_raw is not None and cur_st_raw != "" else None
+    except (TypeError, ValueError):
+        cur_st = None
+    can_claim = int(snapshot.get("mini_can_claim") or 0)
+    last_claim_n = int(snapshot.get("mini_last_claim_day") or 0)
+    last_claim_d = str(snapshot.get("mini_last_claim_vn_day") or "").strip()
+    claimed_today = bool(last_claim_d) and last_claim_d == today_vn_str()
+
+    # Hiển thị theo ngày đã lưu: nhận DN → D1..DN xanh; ô kế = DN+1.
+    # Hôm qua nhận D7 → hôm nay chu kỳ mới: D1 đỏ (không giữ ✓ tuần cũ).
+    # Chỉ đứt chuỗi khi bỏ ≥1 ngày lịch (lastClaim < hôm qua) + API về D1
+    # — tránh false-positive: API stale mini_current_day=1 dù hôm qua vừa nhận DN.
+    new_cycle = bool(last_claim_n >= 7 and not claimed_today)
+    yesterday = (today_vn() - timedelta(days=1)).isoformat()
+    streak_broken = bool(
+        last_claim_d
+        and last_claim_d < yesterday
+        and api_current == 1
+        and last_claim_n > 1
+    )
+    done_through = (
+        0 if (new_cycle or streak_broken) else (last_claim_n if last_claim_n > 0 else 0)
+    )
+
+    if last_claim_n > 0:
+        if claimed_today:
+            if last_claim_n >= 7:
+                current_day = 7
+                today_wait = False
+                cur_st = 2
+            else:
+                current_day = last_claim_n + 1
+                today_wait = False
+        elif new_cycle or streak_broken:
+            current_day = 1  # chu kỳ mới / đứt chuỗi thật
+            today_wait = True
+            cur_st = 0
         else:
-            mini_label = f"Ngày {current_day}"
+            current_day = last_claim_n + 1
+            today_wait = True
+            cur_st = 0
+    else:
+        current_day = api_current
+        today_wait = current_day > 0 and cur_st == 0
+
+    badges: list[dict[str, Any]] = []
+    for i in range(1, 8):
+        if done_through > 0 and i <= done_through:
+            badges.append(
+                {"day": i, "status": 2, "label": "✓", "css": "mini-done", "orphan": False}
+            )
+            continue
+        api_st = day_statuses[i - 1]
+        if api_st == 2 and (done_through <= 0 or i > done_through):
+            api_st = 0
+        badges.append(
+            _mini_day_badge(
+                i,
+                api_st,
+                orphan=False,
+                today_wait=(today_wait and i == current_day),
+            )
+        )
+
+    if last_claim_n >= 7 and claimed_today:
+        mini_label = "Hôm nay đã nhận D7 · đủ tuần"
+    elif claimed_today and last_claim_n > 0:
+        mini_label = f"Hôm nay đã nhận D{last_claim_n}"
+    elif today_wait and current_day > 0:
+        mini_label = f"Ngày {current_day} · chưa nhận"
+    elif current_day <= 0:
+        mini_label = "—"
+    elif cur_st == 1:
+        mini_label = f"Ngày {current_day} · được nhận"
+    elif cur_st == 0:
+        mini_label = f"Ngày {current_day} · chưa đủ"
+    else:
+        mini_label = f"Ngày {current_day}"
 
     synced_day = str(snapshot.get("daily_synced_day") or "").strip() or _iso_to_vn_day(
         snapshot.get("synced_at")
@@ -717,8 +897,13 @@ def mission_cms_fields(snapshot: dict[str, Any] | None) -> dict[str, Any]:
         "daily_161_label": _daily_161_label(st),
         "daily_161_done_bet": done_bet,
         "mini_current_day": current_day,
+        "mini_current_status": cur_st,
+        "mini_can_claim": can_claim,
         "mini_current_label": mini_label,
         "mini_week_days": badges,
+        "mini_claimed_today": claimed_today,
+        "mini_last_claim_day": last_claim_n,
+        "mini_last_claim_vn_day": last_claim_d or None,
         "cua1_bet_target": int(snapshot.get("cua1_bet_target") or 2_688_000),
         "cua1_level_id": snapshot.get("cua1_level_id"),
         "cua1_status": cua1_st,

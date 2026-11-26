@@ -480,9 +480,30 @@ def watch_chat_red_loop(
                         flush=True,
                     )
                     finished.add(rid)
+                    bal_ok = False
+                    try:
+                        from xoso66_session import refresh_account_balance_to_db
+
+                        bal_rep = refresh_account_balance_to_db(
+                            account_id, session, refresh=True
+                        )
+                        bal_ok = bool(bal_rep.get("ok"))
+                        if bal_ok:
+                            print(
+                                f"[CHAT-LIXI] sync balance={bal_rep.get('balance')}",
+                                flush=True,
+                            )
+                        else:
+                            print(
+                                f"[CHAT-LIXI] sync balance fail: {bal_rep.get('error')}",
+                                flush=True,
+                            )
+                    except Exception as e:
+                        print(f"[CHAT-LIXI] sync balance lỗi: {e}", flush=True)
+                    # refresh OK đã ghi DB; fail thì vẫn persist cookie session.
                     if on_persist:
                         on_persist()
-                    else:
+                    elif not bal_ok:
                         persist_session(account_id, session)
                 elif _red_id_done(g):
                     print(

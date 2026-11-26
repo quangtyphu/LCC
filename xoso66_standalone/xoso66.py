@@ -308,6 +308,55 @@ def worker_minigame_ws() -> threading.Thread | None:
 _shutdown_done = False
 
 
+def _confirm_stop() -> bool:
+    """
+    Hỏi Y/N trước khi dừng — tránh Ctrl+C nhầm.
+    Ctrl+C lần 2 trong lúc hỏi → coi như Y.
+
+    Windows: sau Ctrl+C, ``input()`` hay đọc newline thừa trong buffer console
+    → trả về rỗng ngay → bị hủy dừng (log «Đã hủy dừng» sau vài ms).
+    Dùng ``msvcrt.getwch`` + xả buffer để chờ phím thật.
+    """
+    print("\n[MAIN] Dừng chương trình? [Y/N]: ", end="", flush=True)
+    try:
+        if (
+            sys.platform == "win32"
+            and getattr(sys.stdin, "isatty", lambda: False)()
+        ):
+            import msvcrt
+
+            # Xả phím/newline còn lại sau Ctrl+C.
+            while msvcrt.kbhit():
+                msvcrt.getwch()
+            while True:
+                ch = msvcrt.getwch()
+                # Phím đặc biệt (mũi tên…): prefix + 1 byte — bỏ qua.
+                if ch in ("\x00", "\xe0"):
+                    if msvcrt.kbhit():
+                        msvcrt.getwch()
+                    continue
+                if ch == "\x03":  # Ctrl+C
+                    print("", flush=True)
+                    print("[MAIN] Ctrl+C lần 2 — xác nhận dừng.", flush=True)
+                    return True
+                if ch in ("\r", "\n"):
+                    print("", flush=True)
+                    return False
+                print(ch, flush=True)
+                return ch.strip().lower() in ("y",)
+
+        ans = input().strip().lower()
+    except EOFError:
+        # Không có stdin (chạy nền) → dừng luôn.
+        print("Y (no-tty)", flush=True)
+        return True
+    except KeyboardInterrupt:
+        print("", flush=True)
+        print("[MAIN] Ctrl+C lần 2 — xác nhận dừng.", flush=True)
+        return True
+    return ans in ("y", "yes")
+
+
 def _graceful_shutdown() -> None:
     global _shutdown_done
     if _shutdown_done:
@@ -315,7 +364,7 @@ def _graceful_shutdown() -> None:
     _shutdown_done = True
 
     if not stopping():
-        print("\n[MAIN] Ctrl+C — đang dừng WS + API + workers...", flush=True)
+        print("\n[MAIN] Đang dừng WS + API + workers...", flush=True)
         request_stop()
     else:
         print("\n[MAIN] Đang chờ workers thoát...", flush=True)
@@ -372,10 +421,11 @@ def main() -> int:
     port = int(os.environ.get("XOSO66_API_PORT") or cfg.get("api_port") or 8799)
     workers = _cfg_workers()
 
-    def _sig_handler(_signum: int, _frame: object) -> None:
-        from xoso66_shutdown import request_stop
-
-        request_stop()
+    def _sig_handler(signum: int, _frame: object) -> None:
+        # SIGTERM (taskkill / dừng service): dừng ngay, không hỏi.
+        # SIGINT (Ctrl+C): chỉ ngắt main — main sẽ hỏi Y/N trước request_stop.
+        if signum == getattr(signal, "SIGTERM", -1):
+            request_stop()
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGINT, _sig_handler)
@@ -539,6 +589,7 @@ def main() -> int:
         if ab_thread is not None:
             _track_thread(ab_thread)
 
+    ws_thread = None
     try:
         ws_thread = worker_minigame_ws()
         if ws_thread is not None:
@@ -546,9 +597,24 @@ def main() -> int:
         elif not cfg.get("game_worker_enabled") and not quiet:
             print("[GAME] TẮT (game_worker_enabled=false trong config)", flush=True)
     except KeyboardInterrupt:
-        print("\n[MAIN] Hủy khi chuẩn bị WS / nạp.", flush=True)
-        _graceful_shutdown()
-        return 130
+        if stopping() or _confirm_stop():
+            print("\n[MAIN] Hủy khi chuẩn bị WS / nạp.", flush=True)
+            _graceful_shutdown()
+            return 130
+        print("[MAIN] Đã hủy dừng — tiếp tục khởi động…", flush=True)
+        from xoso66_shutdown import clear_stop
+
+        clear_stop()
+        if ws_thread is None and cfg.get("game_worker_enabled"):
+            try:
+                ws_thread = worker_minigame_ws()
+                if ws_thread is not None:
+                    _track_thread(ws_thread)
+            except KeyboardInterrupt:
+                if stopping() or _confirm_stop():
+                    _graceful_shutdown()
+                    return 130
+                clear_stop()
 
     if ab_thread is None and cfg.get("game_worker_enabled"):
         ab_thread = worker_auto_bet()
@@ -557,7 +623,7 @@ def main() -> int:
 
     ui_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
     main_progress(
-        f"[MAIN] Sẵn sàng — API http://{ui_host}:{port}/ | Ctrl+C dừng"
+        f"[MAIN] Sẵn sàng — API http://{ui_host}:{port}/ | Ctrl+C hỏi Y/N rồi mới dừng"
     )
     if not quiet:
         print(
@@ -574,21 +640,34 @@ def main() -> int:
     except (TypeError, ValueError):
         ws_watchdog_interval = 30.0
 
-    try:
-        while True:
+    from xoso66_shutdown import clear_stop
+
+    while True:
+        try:
+            while True:
+                if stopping():
+                    break
+                if not api_thread.is_alive() and not any(
+                    t.is_alive() for t in _bg_threads
+                ):
+                    break
+                now = time.time()
+                if cfg.get("game_worker_enabled") and now >= ws_watchdog_at:
+                    ws_watchdog_at = now + ws_watchdog_interval
+                    _watchdog_ws_worker(cfg)
+                time.sleep(0.5)
+            break
+        except KeyboardInterrupt:
+            # SIGTERM đã request_stop → không hỏi.
             if stopping():
                 break
-            if not api_thread.is_alive() and not any(t.is_alive() for t in _bg_threads):
+            if _confirm_stop():
                 break
-            now = time.time()
-            if cfg.get("game_worker_enabled") and now >= ws_watchdog_at:
-                ws_watchdog_at = now + ws_watchdog_interval
-                _watchdog_ws_worker(cfg)
-            time.sleep(0.5)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        _graceful_shutdown()
+            print("[MAIN] Đã hủy dừng — tiếp tục chạy.", flush=True)
+            clear_stop()
+            continue
+
+    _graceful_shutdown()
 
     return 0 if not stopping() else 130
 
