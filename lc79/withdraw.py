@@ -33,7 +33,7 @@ WITHDRAW_LOCK_SECONDS = 15 * 60
 
 
 def _assert_msbapi_login_before_withdraw(username: str) -> dict | None:
-    """XMSB* phải login được — chỉ gọi 1 lần ngay trước khi rút (HMAC bắt buộc)."""
+    """XMSB* / VCB phải login được — chỉ gọi 1 lần ngay trước khi rút (HMAC bắt buộc)."""
     try:
         from banking_msbapi_login_check import (
             assert_device_login_ok,
@@ -85,10 +85,14 @@ def _assert_msbapi_login_before_withdraw(username: str) -> dict | None:
     )
     if gate.get("ok"):
         return None
-    from banking_msbapi_login_check import lock_lc79_account, should_lock_after_login_check
+    from banking_msbapi_login_check import (
+        lock_lc79_account,
+        login_fail_lock_reason,
+        should_lock_after_login_check,
+    )
 
     if should_lock_after_login_check(gate):
-        lock_lc79_account(username, reason=f"MSBAPI {device} login fail")
+        lock_lc79_account(username, reason=login_fail_lock_reason(gate, device))
     return {"ok": False, "error": gate.get("error") or f"Device {device} không login được"}
 
 
@@ -398,7 +402,7 @@ def withdraw(
         {"ok": True, "message": "...", "balance": 123456} hoặc {"ok": False, "error": "..."}
     """
     try:
-        # Chỉ check login 1 lần ngay trước khi thực hiện lệnh rút.
+        # Chỉ check login MSBAPI/VCBAPI 1 lần ngay trước khi thực hiện lệnh rút.
         blocked = _assert_msbapi_login_before_withdraw(username)
         if blocked:
             return blocked

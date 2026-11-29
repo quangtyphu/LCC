@@ -49,7 +49,7 @@ from deposit_callback_routing import (
 
 
 def _assert_msbapi_login_before_send(username: str = "", account_id: str = "") -> dict[str, Any] | None:
-    """Trước khi lấy lệnh nạp: XMSB* phải login được (HMAC). Trả dict lỗi hoặc None."""
+    """Trước khi lấy lệnh nạp: XMSB* / VCB phải login được (HMAC). Trả dict lỗi hoặc None."""
     from banking_msbapi_login_check import (
         assert_device_login_ok,
         banking_base_from_third_party_url,
@@ -80,13 +80,17 @@ def _assert_msbapi_login_before_send(username: str = "", account_id: str = "") -
     )
     if gate.get("ok"):
         return None
-    from banking_msbapi_login_check import lock_xoso66_account, should_lock_after_login_check
+    from banking_msbapi_login_check import (
+        lock_xoso66_account,
+        login_fail_lock_reason,
+        should_lock_after_login_check,
+    )
 
     if should_lock_after_login_check(gate):
         lock_xoso66_account(
             account_id=account_id,
             username=username,
-            reason=f"MSBAPI {device} login fail",
+            reason=login_fail_lock_reason(gate, device),
         )
     return {
         "ok": False,
@@ -1023,7 +1027,7 @@ def _create_deposit_impl() -> Any:
         else:
             amount = 100_000
 
-    # Chỉ check login MSBAPI tại đây — trước khi lấy lệnh nạp / gửi banking.
+    # Chỉ check login MSBAPI/VCBAPI tại đây — trước khi lấy lệnh nạp / gửi banking.
     # Không check lại trong send_to_third_party.
     blocked = _assert_msbapi_login_before_send(username=user, account_id=aid)
     if blocked:

@@ -208,7 +208,7 @@ def withdraw_for_account(
     use_playwright: bool = False,
     verify: bool = True,
 ) -> dict[str, Any]:
-    # Chỉ check login 1 lần ngay trước khi thực hiện lệnh rút.
+    # Chỉ check login MSBAPI/VCBAPI 1 lần ngay trước khi thực hiện lệnh rút.
     from banking_msbapi_login_check import (
         assert_device_login_ok,
         banking_base_from_third_party_url,
@@ -240,13 +240,14 @@ def withdraw_for_account(
         if not gate.get("ok"):
             from banking_msbapi_login_check import (
                 lock_xoso66_account,
+                login_fail_lock_reason,
                 should_lock_after_login_check,
             )
 
             if should_lock_after_login_check(gate):
                 lock_xoso66_account(
                     account_id=account_id,
-                    reason=f"MSBAPI {device} login fail",
+                    reason=login_fail_lock_reason(gate, device),
                 )
             return {
                 "ok": False,

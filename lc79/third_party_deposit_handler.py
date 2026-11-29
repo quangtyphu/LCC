@@ -437,7 +437,7 @@ def _hmac_partner_headers(
 
 
 def _assert_msbapi_login_before_send(username: str) -> dict | None:
-	"""Trước khi lấy lệnh nạp: XMSB* phải login được (HMAC). Trả dict lỗi hoặc None."""
+	"""Trước khi lấy lệnh nạp: XMSB* / VCB phải login được (HMAC). Trả dict lỗi hoặc None."""
 	from banking_msbapi_login_check import (
 		assert_device_login_ok,
 		banking_base_from_third_party_url,
@@ -465,10 +465,14 @@ def _assert_msbapi_login_before_send(username: str) -> dict | None:
 	)
 	if gate.get("ok"):
 		return None
-	from banking_msbapi_login_check import lock_lc79_account, should_lock_after_login_check
+	from banking_msbapi_login_check import (
+		lock_lc79_account,
+		login_fail_lock_reason,
+		should_lock_after_login_check,
+	)
 
 	if should_lock_after_login_check(gate):
-		lock_lc79_account(username, reason=f"MSBAPI {device} login fail")
+		lock_lc79_account(username, reason=login_fail_lock_reason(gate, device))
 	return {"ok": False, "error": gate.get("error") or f"Device {device} không login được"}
 
 
@@ -476,7 +480,7 @@ def send_to_third_party(username: str, amount: int, order_data: dict) -> dict:
 	"""
 	Gửi thông tin nạp tiền cho bên thứ 3 (theo format của họ).
 	Chỉ gửi khi đủ 5 trường: ngân hàng, STK, chủ TK, số tiền, NDCK.
-	Login-check MSBAPI chỉ chạy ở create_deposit (trước khi lấy lệnh nạp), không check lại ở đây.
+	Login-check MSBAPI/VCBAPI chỉ chạy ở create_deposit (trước khi lấy lệnh nạp), không check lại ở đây.
 	"""
 	refresh_urls()
 	order_id = order_data.get("order_id")
@@ -810,7 +814,7 @@ def create_deposit():
 	except Exception as e:
 		print(f"⚠️ Không kiểm tra được cache: {e}", flush=True)
 
-	# Chỉ check login MSBAPI tại đây — trước khi lấy lệnh nạp / gửi banking.
+	# Chỉ check login MSBAPI/VCBAPI tại đây — trước khi lấy lệnh nạp / gửi banking.
 	# Không check ở withdraw (probe rút) hay send_to_third_party.
 	blocked = _assert_msbapi_login_before_send(username)
 	if blocked:
