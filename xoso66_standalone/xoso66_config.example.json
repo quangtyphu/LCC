@@ -6,6 +6,8 @@
   "_daily_bet_cap": "Hết nick (gồm đang WS) → assign_strategy=2, rồi raise nếu còn tầng. Sau raise: còn room → strategy 1; vẫn hết nick → giữ 2. deposit_raise: hết 890 → 1005 (nick nạp≥min được room 1005; nạp≥play_min mới Đang Chơi — thiếu thì nạp play_min−xxx). raise_enabled: hết 1005 → 2695 + min_jackpot=4 tỷ / step=400tr / side=100k.",
   "_daily_bet_cap_reset": "00:02 giờ VN: ghi daily_bet_cap_vnd=895000, min_jackpot_vnd=2 tỷ, jackpot_side_step_vnd=300tr, side_total_low_vnd=50k, max_bet_per_user_vnd=50k, assign_strategy=1, auto_bet.enabled=true. Tắt scheduler: enabled=false.",
   "auto_deposit": {
+    "enabled": true,
+    "queue_interval_sec": 10,
     "amount_vnd": 1000000,
     "deposit_channel_id": 220,
     "deposit_channel_name": "TIMEPAY-nạp tiền bankking",

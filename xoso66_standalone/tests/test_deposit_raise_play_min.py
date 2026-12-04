@@ -41,6 +41,17 @@ def test_no_play_topup_when_already_at_play_min():
         assert row_needs_deposit_raise_play_topup(row, cfg) is False
 
 
+def test_min_deposit_zero_is_kept_and_zero_deposit_needs_topup():
+    """0 phải giữ 0. Phase 1005: nạp 0đ vẫn < play_min → nạp bù."""
+    from xoso66_ws_pool import _daily_bet_cap_deposit_raise_min_deposit_vnd
+
+    cfg = _cfg(min_dep=0, play_min=300_000)
+    assert _daily_bet_cap_deposit_raise_min_deposit_vnd(cfg) == 0
+    row = {"id": "a1"}
+    with patch("xoso66_ws_pool.row_deposit_today_vnd", return_value=0.0):
+        assert row_needs_deposit_raise_play_topup(row, cfg) is True
+
+
 def test_no_play_topup_when_below_qualify_min():
     cfg = _cfg()
     row = {"id": "a1"}

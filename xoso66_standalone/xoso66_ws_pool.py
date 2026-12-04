@@ -1637,7 +1637,7 @@ def _daily_bet_cap_deposit_raise_min_deposit_vnd(cfg: dict[str, Any]) -> int:
     ab = cfg.get("auto_bet")
     if isinstance(ab, dict) and ab.get("daily_bet_cap_deposit_raise_min_deposit_vnd") is not None:
         try:
-            return max(0, int(ab.get("daily_bet_cap_deposit_raise_min_deposit_vnd") or 300_000))
+            return max(0, int(ab.get("daily_bet_cap_deposit_raise_min_deposit_vnd")))
         except (TypeError, ValueError):
             pass
     return 300_000
@@ -2488,7 +2488,8 @@ def reconcile_ws_pool(
     2) đủ cap cược ngày → Đủ ngày (chỉ log khi ép)
     3) bù Đang Chơi (trừ D) — chỉ log khi bù nick
     4) Đang Chơi chưa có WS → mở WS (chỉ log khi mở)
-    5) Có WS mở + không còn Đang Chơi → đóng. Chỉ log khi đóng.
+    5) Có WS mở + không còn Đang Chơi, và ∉ C → đóng. Chỉ log khi đóng.
+       ∈ C (chờ KQ): giữ socket. Đóng xong không được nằm trong target mở lại.
 
     Luồng chia cược độc lập.
     """
@@ -2649,7 +2650,6 @@ def reconcile_ws_pool(
             reason=f"{ctx} việc5",
             flow=f"{ctx} việc5",
             cfg=cfg,
-            ignore_pending_bet=True,
         )
         closed.extend(out)
         if out:
@@ -2679,10 +2679,13 @@ def reconcile_ws_pool(
 
     dang = dang_choi_account_ids(cfg)
     C = list_C_pending_kq_ids()
-    keep_pending = [a for a in task_keys if a in C]
+    closed_set = {str(a).strip() for a in closed if str(a).strip()}
+    # Vừa đóng (Đủ ngày / Hết Tiền) thì không giữ trong target —
+    # keep_pending từng nhét nick ∈ C vừa bị đóng lại, worker bù WS ngay.
+    keep_pending = [a for a in task_keys if a in C and a not in closed_set]
     target = filter_ws_target_connectable(
         cfg,
-        sorted(set(dang) | set(opened) | set(keep_pending)),
+        sorted((set(dang) | set(opened) | set(keep_pending)) - closed_set),
         ws_task_ids=task_keys,
     )
     task_set = set(task_keys)

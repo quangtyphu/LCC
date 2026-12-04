@@ -9,6 +9,8 @@ Chỉnh trong JSON:
   auto_deposit.deposit_bank_id      (NH chuyển khoản — TIMEPAY bank_list, VD 33 = VPBANK)
   auto_deposit.deposit_bank_name    (tên NH nếu không set deposit_bank_id, mặc định VPBANK)
   auto_deposit.min_deposit_vnd
+  auto_deposit.enabled  (true/false — đóng/mở nạp tự động khi thiếu tiền)
+  auto_deposit.queue_interval_sec  (giây giữa 2 lệnh nạp; mặc định 10; 0 = không chờ)
   game_worker.ws_account_count
   game_worker.ws_default_username  (WS CLI mặc định)
   game_worker.ws_listener_username  (nick giữ WS nghe phiên — không ngắt cap; fallback ws_default_username)
@@ -146,6 +148,8 @@ USER_CONFIG_PATHS: tuple[tuple[str, ...], ...] = (
     ("auto_deposit", "deposit_bank_id"),
     ("auto_deposit", "deposit_bank_name"),
     ("auto_deposit", "min_deposit_vnd"),
+    ("auto_deposit", "enabled"),
+    ("auto_deposit", "queue_interval_sec"),
     ("game_worker", "ws_account_count"),
     ("game_worker", "ws_default_username"),
     ("game_worker", "ws_listener_username"),
@@ -204,6 +208,7 @@ USER_CONFIG_PATHS: tuple[tuple[str, ...], ...] = (
     ("auto_chat_lixi", "parallel"),
     ("auto_chat_lixi", "max_fail_streak"),
     ("auto_chat_lixi", "worker_tick_sec"),
+    ("auto_chat_lixi", "slow_check_sec"),
     ("auto_chat_lixi", "profile"),
     ("auto_chat_lixi", "code_1030_retry_max"),
     ("auto_chat_lixi", "code_1030_retry_delay_sec"),
@@ -406,6 +411,8 @@ HARDCODED_CONFIG: dict[str, Any] = {
         "parallel": 5,
         "max_fail_streak": 5,
         "worker_tick_sec": 10,
+        # Sau retry_through_minute, check đến hết giờ với nhịp này.
+        "slow_check_sec": 30,
         "profile": "android_app",
         "code_1030_retry_max": 3,
         "code_1030_retry_delay_sec": 15,

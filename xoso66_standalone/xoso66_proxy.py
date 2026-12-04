@@ -114,7 +114,11 @@ def ensure_proxy(session: dict, *, explicit_only: bool = False) -> str:
 
 
 def build_proxies(proxy_str: str) -> dict[str, str]:
-    """Dict cho requests / curl_cffi — socks5h như LC79."""
+    """Dict cho requests / curl_cffi.
+
+    DNS phân giải trên máy này (socks5). socks5h bắt proxy tự phân giải;
+    proxy Valentine1 trả SOCKS reply 2 với host game dù proxy vẫn sống.
+    """
     if not has_proxy(proxy_str):
         return {}
     host, port, user, pwd = parse_proxy(proxy_str)
@@ -122,7 +126,7 @@ def build_proxies(proxy_str: str) -> dict[str, str]:
         auth = f"{user}:{pwd}@"
     else:
         auth = ""
-    url = f"socks5h://{auth}{host}:{port}"
+    url = f"socks5://{auth}{host}:{port}"
     return {"http": url, "https": url}
 
 

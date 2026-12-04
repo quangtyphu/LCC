@@ -1,22 +1,24 @@
 # -*- coding: utf-8 -*-
 """
-Auto nhận lì xì phòng chat — từ phút :02 mỗi giờ VN (bao chat thường rơi :02, không phải :01).
+Auto nhận lì xì phòng chat. Mỗi giờ phát 1 bao, không cố định phút.
 
-Chỉ chạy trong ``hours_start``..``hours_end`` VN (mặc định 11–21, 9 khung).
-22h–10h sáng hôm sau: không có lì xì chat → worker bỏ qua, không discover/grab.
+Chỉ chạy trong ``hours_start``..``hours_end`` VN (mặc định 11–21).
+Ngoài khung giờ: worker bỏ qua, không discover/grab.
 
 Bật: auto_chat_lixi.enabled=true. Song song parallel (mặc định 5).
 
-Eligible (1 lần/ngày VN, cache file — 9 khung giờ chỉ lôi ra dùng):
+Eligible (1 lần/ngày VN, cache file — các khung giờ chỉ lôi ra dùng):
 - Nạp hôm qua ≥ ``min_deposit_yesterday_vnd`` (mặc định 300k)
 - Cược hôm qua ≥ ``min_bet_yesterday_vnd`` (mặc định 1tr)
 
-Discover: **1 nick** random (session sẵn) + getChatLog.red_notify — không thấy bao thì
-thử lại sau ``worker_tick_sec`` (mặc định 10s).
-Lặp đến ``retry_through_minute`` (mặc định :04) trong cùng giờ.
+Discover: **1 nick** random (session sẵn) + getChatLog.red_notify.
+- Phút ``minute`` → ``retry_through_minute`` (mặc định :02–:04): mỗi ``worker_tick_sec`` (mặc định 10s).
+- Các phút còn lại trong giờ: mỗi ``slow_check_sec`` (mặc định 30s).
+- Không thấy bao: im lặng, không in log, không ghi DB — check tiếp.
+- Đã grab trong giờ đó (``ran``): nghỉ đến giờ sau.
 Grab: thứ tự nick random, song song ``parallel``.
-Vòng 1: nhận hết eligible (không retry code 1054/1030 tại chỗ).
-Nick lỗi cần retry → vòng 2 ngay sau vòng 1, chỉ những nick đó (có retry 1054/1030).
+Vòng 1: nhận hết eligible (không retry code 1054/1030/476 tại chỗ).
+Nick lỗi cần retry → vòng 2 ngay sau vòng 1, chỉ những nick đó (có retry 1054/1030/476).
 
 Empty response / HTTP 475 (mất session hoặc CF chặn) → **không** chen vào vòng retry
 chính: đẩy sang luồng riêng (login lại → grab), tránh login chậm/475 làm chậm nhận lì xì.
@@ -59,6 +61,11 @@ _TRY_AGAIN_CODE = 1030
 _TRY_AGAIN_RETRY_MAX = 3
 _TRY_AGAIN_RETRY_DELAY_SEC = 15.0
 
+# 476 «Thất bại» — retry như 1054/1030 (vòng 1 defer, vòng 2 tại chỗ).
+_FAIL_CODE = 476
+_FAIL_RETRY_MAX = 3
+_FAIL_RETRY_DELAY_SEC = 1.0
+
 # Empty / CF 475 → luồng riêng: login rồi grab (không chặn batch nhận lì xì).
 _CF_BLOCK_HTTP = frozenset({475, 403})
 _SESSION_RETRY_Q: Queue[dict[str, Any]] = Queue()
@@ -82,7 +89,7 @@ def _schedule_minute() -> int:
 
 
 def _retry_through_minute() -> int:
-    """Phút cuối cùng trong giờ vẫn thử discover nếu các lần trước no_red."""
+    """Phút cuối của cửa sổ check dày (gồm cả phút này). Sau đó chuyển sang slow_check_sec."""
     start = _schedule_minute()
     end = int(_cfg().get("retry_through_minute", start + 2))
     return max(start, min(59, end))
@@ -92,6 +99,24 @@ def _discover_minutes() -> tuple[int, ...]:
     start = _schedule_minute()
     end = _retry_through_minute()
     return tuple(range(start, end + 1))
+
+
+def _slow_check_sec() -> float:
+    """Nhịp check sau cửa sổ dày, đến hết giờ. Config ``slow_check_sec``, mặc định 30."""
+    try:
+        return max(1.0, float(_cfg().get("slow_check_sec", 30)))
+    except (TypeError, ValueError):
+        return 30.0
+
+
+def _in_fast_discover_window(minute: int) -> bool:
+    return _schedule_minute() <= int(minute) <= _retry_through_minute()
+
+
+def _poll_interval_sec(minute: int) -> float:
+    if _in_fast_discover_window(minute):
+        return _worker_tick_sec()
+    return _slow_check_sec()
 
 
 def _parallel() -> int:
@@ -191,6 +216,10 @@ def _is_try_again_1030(result: dict[str, Any]) -> bool:
     return _grab_code(result) == _TRY_AGAIN_CODE
 
 
+def _is_fail_476(result: dict[str, Any]) -> bool:
+    return _grab_code(result) == _FAIL_CODE
+
+
 def _is_empty_grab_response(result: dict[str, Any]) -> bool:
     """
     Grab không trả code (body rỗng / parse fail / HTTP lỗi không JSON).
@@ -242,6 +271,8 @@ def _retry_plan(result: dict[str, Any]) -> tuple[int, float, bool, str] | None:
             True,
             "1030",
         )
+    if _is_fail_476(result):
+        return (_FAIL_RETRY_MAX, _FAIL_RETRY_DELAY_SEC, False, "476")
     return None
 
 
@@ -286,7 +317,7 @@ def _release_session_retry_inflight(account_id: str, red_id: int) -> None:
 
 def _process_session_retry_job(job: dict[str, Any]) -> dict[str, Any]:
     """
-    Luồng riêng: force login → grab lại (có retry 1054/1030 tại chỗ).
+    Luồng riêng: force login → grab lại (có retry 1054/1030/476 tại chỗ).
     Không chạy trong pool nhận lì xì chính.
     """
     from xoso66_chat_red_packet import grab_chat_red
@@ -336,7 +367,7 @@ def _process_session_retry_job(job: dict[str, Any]) -> dict[str, Any]:
     g = grab_chat_red(session, red_id, client_profile=profile, join_chat=True)
     retry_counts: dict[str, int] = {}
     while not stopping():
-        # Sau login chỉ retry 1054/1030; empty lần nữa → fail (không login vòng).
+        # Sau login chỉ retry 1054/1030/476; empty lần nữa → fail (không login vòng).
         if _is_session_lost_grab(g):
             break
         plan = _retry_plan(g)
@@ -688,18 +719,16 @@ def _seconds_since_last_attempt(hour_key: str) -> float | None:
 
 
 def _due_for_hourly_run() -> bool:
+    """Cả giờ đều check. Giờ đã grab thì bỏ. Không thấy bao không kết thúc slot."""
     now = now_vn()
     if not _in_chat_lixi_hours(now):
         return False
     minute = int(now.minute)
-    if minute not in _discover_minutes():
-        return False
     hour_key = vn_hour_key(now)
     if slot_already_ran(hour_key):
         return False
-    # Trước đây gate theo phút (~60s/lần). Giờ theo worker_tick_sec (mặc định 10s).
     elapsed = _seconds_since_last_attempt(hour_key)
-    if elapsed is not None and elapsed < _worker_tick_sec():
+    if elapsed is not None and elapsed < _poll_interval_sec(minute):
         return False
     return True
 
@@ -822,7 +851,7 @@ def _grab_one(
                 profile=profile,
                 grab=g,
             )
-        # Mỗi code retry có budget riêng; đổi code (1054↔1030) thì đếm lại từ 1.
+        # Mỗi code retry có budget riêng; đổi code (1054↔1030↔476) thì đếm lại từ 1.
         retry_counts: dict[str, int] = {}
         # Vòng 1: không retry tại chỗ — đánh dấu needs_retry để quay lại cuối.
         if not inline_retry:
@@ -992,7 +1021,6 @@ def _discover_live_one(
                 flush=True,
             )
             return live, user
-        print(f"[AUTO-CHAT-LIXI] Discover no_red nick={user}", flush=True)
         return None, user
     except Exception as e:
         print(f"[AUTO-CHAT-LIXI] Discover lỗi {user}: {e}", flush=True)
@@ -1161,7 +1189,7 @@ def run_hourly_chat_lixi_batch(*, reason: str = "scheduled") -> dict[str, Any] |
         if slot_already_ran(hour_key):
             return None
         elapsed = _seconds_since_last_attempt(hour_key)
-        if elapsed is not None and elapsed < _worker_tick_sec():
+        if elapsed is not None and elapsed < _poll_interval_sec(run_minute):
             return None
 
         from xoso66_accounts_db import list_accounts
@@ -1192,33 +1220,16 @@ def run_hourly_chat_lixi_batch(*, reason: str = "scheduled") -> dict[str, Any] |
 
         # Discover: ưu tiên eligible; thiếu session thì fallback all.
         discover_pool = accounts if any(_session_ready(a) for a in accounts) else _shuffle_accounts(all_accounts)
-        live, discover_user = _discover_live_one(discover_pool)
+        live, _discover_user = _discover_live_one(discover_pool)
 
         if not live:
-            final_attempt = run_minute >= _retry_through_minute()
-            if final_attempt:
-                insert_claim(
-                    account_id="_system",
-                    username=discover_user or "_",
-                    red_id=None,
-                    money=0,
-                    status="no_red",
-                    msg="khong co bao time_interval > 0",
-                    vn_hour=hour_key,
-                )
-                _mark_slot_ran(hour_key, minute=run_minute, note="no_red_final")
-                print(
-                    f"[AUTO-CHAT-LIXI] {hour_key} :{run_minute:02d} ({reason}): "
-                    f"không có bao (1 nick) — kết thúc slot",
-                    flush=True,
-                )
-            else:
-                _mark_hour_progress(
-                    hour_key,
-                    minute=run_minute,
-                    finished=False,
-                    note="no_red_retry",
-                )
+            # Cả giờ chỉ có 1 bao, không biết phút nào. Không thấy thì check tiếp, im lặng.
+            _mark_hour_progress(
+                hour_key,
+                minute=run_minute,
+                finished=False,
+                note="no_red_retry",
+            )
             return {
                 "ok": True,
                 "vn_hour": hour_key,
@@ -1226,7 +1237,7 @@ def run_hourly_chat_lixi_batch(*, reason: str = "scheduled") -> dict[str, Any] |
                 "total": len(accounts),
                 "success": 0,
                 "skipped": "no_red",
-                "retry": not final_attempt,
+                "retry": True,
             }
 
         red_id = int(live["red_id"])
@@ -1239,7 +1250,7 @@ def run_hourly_chat_lixi_batch(*, reason: str = "scheduled") -> dict[str, Any] |
             flush=True,
         )
 
-        # Vòng 1: nhận hết, không retry 1054/1030 tại chỗ.
+        # Vòng 1: nhận hết, không retry 1054/1030/476 tại chỗ.
         round1, stopped_fail_streak = _grab_round(
             accounts,
             red_id=red_id,
@@ -1264,7 +1275,7 @@ def run_hourly_chat_lixi_batch(*, reason: str = "scheduled") -> dict[str, Any] |
             r for r in round1 if not r.get("needs_retry")
         ]
 
-        # Vòng 2: chỉ nick defer — nối tiếp ngay, có inline retry 1054/1030.
+        # Vòng 2: chỉ nick defer — nối tiếp ngay, có inline retry 1054/1030/476.
         if retry_accs and not stopping() and not stopped_fail_streak:
             print(
                 f"[AUTO-CHAT-LIXI] Vòng 1 xong — {len(retry_accs)} nick cần retry "
@@ -1315,15 +1326,16 @@ def run_hourly_chat_lixi_batch(*, reason: str = "scheduled") -> dict[str, Any] |
 
 def worker_auto_chat_lixi_loop(*, quiet: bool = False) -> None:
     _ensure_session_retry_thread()
-    tick = _worker_tick_sec()
     if not quiet:
         en = "BẬT" if auto_chat_lixi_enabled() else "TẮT"
         mins = _discover_minutes()
-        window = f":{mins[0]:02d}" if len(mins) == 1 else f":{mins[0]:02d}-:{mins[-1]:02d}"
+        window = f":{mins[0]:02d}" if len(mins) == 1 else f":{mins[0]:02d}–:{mins[-1]:02d}"
         hs, he = _hours_start(), _hours_end()
         print(
-            f"[AUTO-CHAT-LIXI] Worker: {hs:02d}–{he:02d}h VN (phút {window}), "
-            f"parallel {_parallel()}, "
+            f"[AUTO-CHAT-LIXI] Worker: {hs:02d}–{he:02d}h VN, mỗi giờ 1 bao. "
+            f"{window} mỗi {_worker_tick_sec():.0f}s, phút còn lại mỗi "
+            f"{_slow_check_sec():.0f}s. Đã nhận thì nghỉ đến giờ sau. "
+            f"Không thấy bao thì im. parallel {_parallel()}, "
             f"eligible nạp≥{_min_deposit_yesterday_vnd():,.0f}+"
             f"cược≥{_min_bet_yesterday_vnd():,.0f} hôm qua — hiện {en}",
             flush=True,
@@ -1335,10 +1347,9 @@ def worker_auto_chat_lixi_loop(*, quiet: bool = False) -> None:
         except Exception as e:
             if not stopping():
                 print(f"[AUTO-CHAT-LIXI] Lỗi vòng quét: {e}", flush=True)
-        for _ in range(max(1, int(tick))):
-            if stopping():
-                break
-            time.sleep(1)
+        if stopping():
+            break
+        time.sleep(1)
     print("[AUTO-CHAT-LIXI] Worker đã dừng.", flush=True)
 
 

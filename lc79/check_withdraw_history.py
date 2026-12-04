@@ -13,12 +13,11 @@ def _parse_datetime(dt_str):
 
 def effective_withdraw_status(tx) -> str:
     """
-    Game có thể trả status='Đang xử lý' nhưng reason='Thành công'.
-    Ưu tiên reason làm trạng thái thực tế khi lưu/cập nhật CMS.
+    Lấy trạng thái lệnh rút theo trường Trạng thái (status), không dùng Mô tả (reason).
+
+    Game có thể trả reason='Thành công' dù status='Thất bại' — reason chỉ nghĩa là
+    hệ thống đã xử lý xong yêu cầu, không phải tiền đã rút thành công.
     """
-    reason = (tx.get("reason") or "").strip()
-    if reason:
-        return reason
     status = (tx.get("status") or "").strip()
     return status or "pending"
 

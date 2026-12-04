@@ -33,6 +33,9 @@ required_bets: Dict[str, int] = {}
 success_cooldowns: Dict[str, float] = {}
 SUCCESS_COOLDOWN_SECONDS = 300  # 5 phút (300 giây)
 
+# [-20] "Rút tiền chưa thành công…": giữ trong hàng chờ, thử lại sau 5 phút
+WITHDRAW_MINUS20_RETRY_SECONDS = 300
+
 # Global cooldown between withdraw commands (all users)
 WITHDRAW_GLOBAL_COOLDOWN_SECONDS = 60  # 1 phút
 last_withdraw_at: float = 0.0
@@ -795,6 +798,17 @@ def _defer_pending_retry(username: str, delay_seconds: int, reason: str = "wait_
     _sync_state_to_file()
 
 
+def _defer_minus20_retry(username: str) -> int:
+    """[-20]: giữ hàng chờ rút, thử lại sau 5 phút kể từ lúc gặp lỗi. Status ready nên vẫn khóa cược."""
+    delay = WITHDRAW_MINUS20_RETRY_SECONDS
+    _defer_pending_retry(username, delay, reason="wait_minus20")
+    print(
+        f"⏳ [AutoWithdraw][{username}] [-20] Đưa vào hàng chờ, rút lại sau {delay // 60} phút",
+        flush=True,
+    )
+    return delay
+
+
 def _set_required_bet(username: str, need_more: int):
     if need_more <= 0:
         return
@@ -955,6 +969,10 @@ def _process_pending_withdrawals():
             _defer_pending_retry(username, delay, reason="wait_minus11")
             continue
 
+        if error_code == -20:
+            _defer_minus20_retry(username)
+            continue
+
         _cancel_pending_withdrawal(
             username,
             f"Code {error_code}" if error_code is not None else "Rút tiền thất bại",
@@ -1030,6 +1048,14 @@ def _finalize_after_withdraw_api(
             "withdrew": False,
             "pending": True,
             "message": f"[-11 chờ thêm] Hẹn retry riêng sau {delay}s",
+        }
+    if error_code == -20:
+        delay = _defer_minus20_retry(username)
+        return {
+            "ok": True,
+            "withdrew": False,
+            "pending": True,
+            "message": f"[-20] Hẹn retry sau {delay}s",
         }
 
     err_msg = result.get("error", "")
@@ -1142,6 +1168,16 @@ def handle_won_session_withdrawal(
                 "ok": True,
                 "withdrew": False,
                 "message": "Pending status không hợp lệ, đã hủy",
+            }
+
+        next_retry_at = pending.get("next_retry_at")
+        if isinstance(next_retry_at, (int, float)) and next_retry_at > time.time():
+            remain = max(1, int(next_retry_at - time.time()))
+            return {
+                "ok": True,
+                "withdrew": False,
+                "pending": True,
+                "message": f"Đang trong hàng chờ rút, còn ~{remain}s",
             }
 
         amount = pending.get("amount") or find_nearest_withdraw_amount(balance)

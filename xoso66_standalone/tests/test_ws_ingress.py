@@ -181,10 +181,15 @@ class TestPhiênMoiViec15(unittest.TestCase):
         min_target: int,
         pending: set[str] | None = None,
         deposit_busy: set[str] | None = None,
+        pending_kq: set[str] | None = None,
+        exhausted: set[str] | None = None,
     ):
         from unittest.mock import patch
 
         import xoso66_ws_pool as pool
+
+        kq = set(pending_kq or ())
+        done_cap = set(exhausted or ())
 
         def fake_dang(_cfg, **_kw):
             return set(dang)
@@ -207,7 +212,8 @@ class TestPhiênMoiViec15(unittest.TestCase):
             patch.object(
                 pool, "account_balance_vnd", lambda row: float(row.get("balance") or 0)
             ),
-            patch.object(pool, "list_C_pending_kq_ids", lambda: set()),
+            patch.object(pool, "list_C_pending_kq_ids", lambda: set(kq)),
+            patch.object(pool, "_pending_bet_skip_ids", lambda: set(kq)),
             patch.object(pool, "is_win_credit_recheck_pending", lambda *a, **k: False),
             patch.object(pool, "win_credit_recheck_age_sec", lambda *a, **k: None),
             patch.object(pool, "win_credit_recheck_ttl_sec", lambda cfg: 60),
@@ -228,7 +234,11 @@ class TestPhiênMoiViec15(unittest.TestCase):
             patch.object(
                 pool, "filter_ws_target_connectable", lambda cfg, ids, **kw: list(ids)
             ),
-            patch.object(pool, "is_row_exhausted_daily_cap", lambda *a, **k: False),
+            patch.object(
+                pool,
+                "is_row_exhausted_daily_cap",
+                lambda row, **_k: str((row or {}).get("id") or "") in done_cap,
+            ),
             patch("xoso66_proxy.is_proxy_dead", lambda *_a, **_k: False),
         ]
         for p in patches:
@@ -300,6 +310,57 @@ class TestPhiênMoiViec15(unittest.TestCase):
         )
         if plan is not None:
             self.assertNotIn("acc_dep", plan.prune_removed)
+
+    def test_du_ngay_while_pending_kq_keeps_ws(self) -> None:
+        """Đủ ngày khi còn chờ KQ: đổi status, không đóng, không đưa vào list mở."""
+        dang = {"toku"}
+        rows = {
+            "toku": {
+                "id": "toku",
+                "username": "tokudamara",
+                "status": "Đang Chơi",
+                "balance": 1_500_000,
+            }
+        }
+        plan = self._run_reconcile(
+            dang=dang,
+            rows=rows,
+            connected={"toku"},
+            tasks=["toku"],
+            min_target=0,
+            pending_kq={"toku"},
+            exhausted={"toku"},
+        )
+        self.assertEqual(rows["toku"]["status"], "Đủ ngày")
+        if plan is not None:
+            self.assertNotIn("toku", plan.prune_removed)
+            self.assertNotIn("toku", plan.fill_connect_ids)
+            self.assertIn("toku", plan.target)
+
+    def test_du_ngay_after_result_closes_without_reopen(self) -> None:
+        """Hết chờ KQ: đóng một lần và không còn trong target để bù WS."""
+        dang = {"toku"}
+        rows = {
+            "toku": {
+                "id": "toku",
+                "username": "tokudamara",
+                "status": "Đang Chơi",
+                "balance": 1_500_000,
+            }
+        }
+        plan = self._run_reconcile(
+            dang=dang,
+            rows=rows,
+            connected={"toku"},
+            tasks=["toku"],
+            min_target=0,
+            exhausted={"toku"},
+        )
+        self.assertIsNotNone(plan)
+        self.assertEqual(rows["toku"]["status"], "Đủ ngày")
+        self.assertIn("toku", plan.prune_removed)
+        self.assertNotIn("toku", plan.target)
+        self.assertNotIn("toku", plan.fill_connect_ids)
 
 
 class TestRoundResultClaim(unittest.TestCase):

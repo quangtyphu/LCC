@@ -119,7 +119,7 @@ def _sync_pending_for_user(username: str, pending_rows: list[dict]) -> None:
             )
         elif game_status != db_status:
             print(
-                f"⚠️ [PENDING-WD][{username}] Game(reason)={game_status}, DB={db_status} "
+                f"⚠️ [PENDING-WD][{username}] Game(status)={game_status}, DB={db_status} "
                 f"nhưng chưa cập nhật được lệnh {tx_id}",
                 flush=True,
             )

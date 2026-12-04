@@ -1058,7 +1058,13 @@ class WsPoolSupervisor:
         to_open = sorted(want_open or (target_set - task_keys))
         from xoso66_cf import is_account_cf_rate_limited
 
-        to_open = [a for a in to_open if not is_account_cf_rate_limited(a)]
+        pruned = {str(a).strip() for a in plan.prune_removed if str(a).strip()}
+        # Vừa đóng trong cùng vòng (việc5) — không bù WS lại.
+        to_open = [
+            a
+            for a in to_open
+            if a not in pruned and not is_account_cf_rate_limited(a)
+        ]
         # Task đang chạy (kể cả connect dở): giữ nguyên — không stop/spawn lại mỗi phiên.
         # Chỉ bù nick chưa có task sống; task đã chết (done) thì pop rồi apply_pool mở lại.
         running = {
