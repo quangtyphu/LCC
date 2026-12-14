@@ -13,6 +13,7 @@ queue_state.json
 *.db
 
 # Bỏ qua thư mục output và cache
+logs/
 qr_outputs/
 processed/
 queue/

@@ -17,8 +17,8 @@ Discover: **1 nick** random (session sẵn) + getChatLog.red_notify.
 - Không thấy bao: im lặng, không in log, không ghi DB — check tiếp.
 - Đã grab trong giờ đó (``ran``): nghỉ đến giờ sau.
 Grab: thứ tự nick random, song song ``parallel``.
-Vòng 1: nhận hết eligible (không retry code 1054/1030/476 tại chỗ).
-Nick lỗi cần retry → vòng 2 ngay sau vòng 1, chỉ những nick đó (có retry 1054/1030/476).
+Vòng 1: nhận hết eligible (không retry code 1054/1030/476 và lỗi proxy curl 97 tại chỗ).
+Nick lỗi cần retry → vòng 2 ngay sau vòng 1, chỉ những nick đó (có retry 1054/1030/476/proxy).
 
 Empty response / HTTP 475 (mất session hoặc CF chặn) → **không** chen vào vòng retry
 chính: đẩy sang luồng riêng (login lại → grab), tránh login chậm/475 làm chậm nhận lì xì.
@@ -65,6 +65,10 @@ _TRY_AGAIN_RETRY_DELAY_SEC = 15.0
 _FAIL_CODE = 476
 _FAIL_RETRY_MAX = 3
 _FAIL_RETRY_DELAY_SEC = 1.0
+
+# Proxy đóng giữa chừng (curl 97) — cùng nhịp 1054/476, không ghi error rồi bỏ.
+_PROXY_RETRY_MAX = 3
+_PROXY_RETRY_DELAY_SEC = 1.0
 
 # Empty / CF 475 → luồng riêng: login rồi grab (không chặn batch nhận lì xì).
 _CF_BLOCK_HTTP = frozenset({475, 403})
@@ -240,9 +244,74 @@ def _grab_http_status(result: dict[str, Any]) -> int | None:
         return None
 
 
+def _is_proxy_closed_exc(exc: BaseException) -> bool:
+    """ProxyError / curl 97 «connection to proxy closed» — lỗi đường truyền, không phải hết bao."""
+    name = type(exc).__name__.lower()
+    msg = str(exc or "").lower()
+    if "proxyerror" in name or "proxyerror" in msg:
+        return True
+    if "connection to proxy closed" in msg or "curl: (97" in msg:
+        return True
+    try:
+        from xoso66_proxy import is_proxy_transport_error
+
+        if is_proxy_transport_error(exc):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _is_proxy_retry(result: dict[str, Any]) -> bool:
+    if result.get("proxy_error"):
+        return True
+    msg = str(result.get("msg") or "").lower()
+    return (
+        "proxyerror" in msg
+        or "connection to proxy closed" in msg
+        or "curl: (97" in msg
+    )
+
+
+def _proxy_grab_result(exc: BaseException, red_id: int) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "code": None,
+        "msg": f"{type(exc).__name__}: {exc}",
+        "proxy_error": True,
+        "red_id": int(red_id),
+    }
+
+
+def _grab_chat_red_retryable(
+    session: dict,
+    red_id: int,
+    *,
+    client_profile: str,
+    join_chat: bool = True,
+) -> dict[str, Any]:
+    """Grab; ProxyError thành kết quả retry được, exception khác vẫn ném ra."""
+    from xoso66_chat_red_packet import grab_chat_red
+
+    try:
+        return grab_chat_red(
+            session,
+            red_id,
+            client_profile=client_profile,
+            join_chat=join_chat,
+        )
+    except Exception as e:
+        if _is_proxy_closed_exc(e):
+            return _proxy_grab_result(e, int(red_id))
+        raise
+
+
 def _is_session_lost_grab(result: dict[str, Any]) -> bool:
     """Empty body hoặc CF HTTP 475/403 — cần login lại trên luồng riêng."""
     if bool(result.get("ok")):
+        return False
+    # Proxy đóng không phải mất session — đi vòng retry 1054/476, không login lại.
+    if _is_proxy_retry(result):
         return False
     http = _grab_http_status(result)
     if http is not None and http in _CF_BLOCK_HTTP:
@@ -261,6 +330,7 @@ def _retry_plan(result: dict[str, Any]) -> tuple[int, float, bool, str] | None:
     """
     Trả (max_retry, delay_sec, join_chat_on_retry, label) nếu nên retry; None = dừng.
     Empty/475 không nằm đây — đi luồng session-retry riêng.
+    Proxy curl 97 đi cùng 1054/476: vòng 1 hoãn, vòng 2 thử lại tại chỗ.
     """
     if _is_server_busy_1054(result):
         return (_BUSY_RETRY_MAX, _BUSY_RETRY_DELAY_SEC, False, "1054")
@@ -273,6 +343,8 @@ def _retry_plan(result: dict[str, Any]) -> tuple[int, float, bool, str] | None:
         )
     if _is_fail_476(result):
         return (_FAIL_RETRY_MAX, _FAIL_RETRY_DELAY_SEC, False, "476")
+    if _is_proxy_retry(result):
+        return (_PROXY_RETRY_MAX, _PROXY_RETRY_DELAY_SEC, False, "97")
     return None
 
 
@@ -317,10 +389,9 @@ def _release_session_retry_inflight(account_id: str, red_id: int) -> None:
 
 def _process_session_retry_job(job: dict[str, Any]) -> dict[str, Any]:
     """
-    Luồng riêng: force login → grab lại (có retry 1054/1030/476 tại chỗ).
+    Luồng riêng: force login → grab lại (có retry 1054/1030/476/proxy tại chỗ).
     Không chạy trong pool nhận lì xì chính.
     """
-    from xoso66_chat_red_packet import grab_chat_red
     from xoso66_session import ensure_session, persist_session
 
     aid = str(job.get("account_id") or "").strip()
@@ -364,10 +435,12 @@ def _process_session_retry_job(job: dict[str, Any]) -> dict[str, Any]:
         out["msg"] = "stopping"
         return out
 
-    g = grab_chat_red(session, red_id, client_profile=profile, join_chat=True)
+    g = _grab_chat_red_retryable(
+        session, red_id, client_profile=profile, join_chat=True
+    )
     retry_counts: dict[str, int] = {}
     while not stopping():
-        # Sau login chỉ retry 1054/1030/476; empty lần nữa → fail (không login vòng).
+        # Sau login chỉ retry 1054/1030/476/proxy; empty lần nữa → fail (không login vòng).
         if _is_session_lost_grab(g):
             break
         plan = _retry_plan(g)
@@ -394,7 +467,7 @@ def _process_session_retry_job(job: dict[str, Any]) -> dict[str, Any]:
             slept += step
         if stopping():
             break
-        g = grab_chat_red(
+        g = _grab_chat_red_retryable(
             session,
             red_id,
             client_profile=profile,
@@ -817,7 +890,6 @@ def _grab_one(
     inline_retry: bool = True,
 ) -> dict[str, Any]:
     from xoso66_accounts_db import account_to_session_dict
-    from xoso66_chat_red_packet import grab_chat_red
 
     aid = str(acc.get("id") or "").strip()
     user = str(acc.get("username") or "").strip()
@@ -840,7 +912,7 @@ def _grab_one(
         return out
     try:
         session = account_to_session_dict(acc)
-        g = grab_chat_red(session, red_id, client_profile=profile)
+        g = _grab_chat_red_retryable(session, red_id, client_profile=profile)
         # Empty / CF 475 → luồng riêng (login+grab), không chen batch chính.
         if _is_session_lost_grab(g):
             return _defer_session_lost_grab(
@@ -917,7 +989,7 @@ def _grab_one(
                     slept += step
                 if stopping():
                     break
-                g = grab_chat_red(
+                g = _grab_chat_red_retryable(
                     session,
                     red_id,
                     client_profile=profile,

@@ -886,15 +886,15 @@ def _run_poll_after_third_party(order_id: int) -> None:
 @app.route("/callback", methods=["POST"])
 def receive_callback() -> Any:
     data = request.json or {}
-    order_id = from_banking_game_deposit_order_id(
-        data.get("order_id") or data.get("orderId")
-    )
+    raw_order_id = data.get("order_id") or data.get("orderId")
+    order_id = from_banking_game_deposit_order_id(raw_order_id)
     status_raw = data.get("status")
     status = _normalize_callback_status(status_raw)
     username = data.get("username", "")
 
     print(
-        f"[CALLBACK] nhận order={order_id} status={status_raw!r}→{status!r} user={username}",
+        f"[CALLBACK] nhận order={order_id} raw={raw_order_id!r} "
+        f"status={status_raw!r}→{status!r} user={username}",
         flush=True,
     )
 
@@ -908,7 +908,8 @@ def receive_callback() -> Any:
     ).strip()
 
     try:
-        game = resolve_callback_game(order_id, username, transfer_content)
+        # Resolve theo raw (azp_/xoso66_/nap_) trước khi chỉ còn id local.
+        game = resolve_callback_game(raw_order_id, username, transfer_content)
         if game == "lc79":
             print(
                 f"[CALLBACK] bỏ qua #{order_id} [{username}] — đơn LC79 (handler :5000)",

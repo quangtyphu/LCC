@@ -56,7 +56,8 @@ def pick_playing_from_sqlite() -> str | None:
     if not os.path.isfile(DB_PATH):
         return None
     try:
-        conn = sqlite3.connect(DB_PATH)
+        conn = sqlite3.connect(DB_PATH, timeout=30)
+        conn.execute("PRAGMA busy_timeout=5000")
         cur = conn.cursor()
         cur.execute(
             """
@@ -103,7 +104,8 @@ def pick_any_token_from_sqlite() -> str | None:
     if not os.path.isfile(DB_PATH):
         return None
     try:
-        conn = sqlite3.connect(DB_PATH)
+        conn = sqlite3.connect(DB_PATH, timeout=30)
+        conn.execute("PRAGMA busy_timeout=5000")
         cur = conn.cursor()
         cur.execute(
             """

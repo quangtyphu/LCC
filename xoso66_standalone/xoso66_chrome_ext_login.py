@@ -547,6 +547,43 @@ def _walk_controls(
         return
 
 
+def _find_exact_control(win: Any, name: str, *, search_depth: int = 32) -> Any | None:
+    """Tìm control đúng Name. Timeout ngắn — gọi mỗi vòng login."""
+    try:
+        found = win.Control(Name=name, searchDepth=search_depth)
+        if found.Exists(0.8, 0.05):
+            return found
+    except Exception:
+        return None
+    return None
+
+
+def _dismiss_loi_popup(win: Any, *, prefer_confirm: bool = False) -> str:
+    """
+    Popup «Lỗi» (Hủy / Xác nhận) của site khi request trả HTTP 401/1004.
+
+    Axios interceptor hiện Dialog.confirm; overlay che cả trang nên click
+    «Đăng nhập» không tới nút. Hủy chỉ đóng. Xác nhận gọi user/logout
+    (xóa phiên hết hạn nếu popup hiện lại ngay).
+    Trả 'huy' | 'xac_nhan' | ''.
+    """
+    huy = _find_exact_control(win, "Hủy")
+    if huy is None:
+        return ""
+    xac = _find_exact_control(win, "Xác nhận")
+    if xac is None:
+        return ""
+    # Không bấm mọi cặp Hủy/Xác nhận — phải có title «Lỗi».
+    if _find_exact_control(win, "Lỗi") is None:
+        return ""
+    target = xac if prefer_confirm else huy
+    try:
+        target.Click()
+    except Exception:
+        return ""
+    return "xac_nhan" if prefer_confirm else "huy"
+
+
 def _dismiss_restore_bubble(win: Any, auto: Any) -> None:
     try:
         win.SetFocus()
@@ -1285,6 +1322,7 @@ def _ui_login_in_chrome_loop(
     wait_page_since = 0.0
     last_progress = 0.0
     logout_attempted = False
+    loi_huy_n = 0
     uia_timeout_n = 0
     t_loop0 = time.time()
     brought_front = False
@@ -1365,6 +1403,19 @@ def _ui_login_in_chrome_loop(
         if not dismissed_restore:
             _dismiss_restore_bubble(win, auto)
             dismissed_restore = True
+
+        # Popup «Lỗi» (401) phủ overlay — phải tắt trước khi scan/gõ/bấm.
+        which_loi = _dismiss_loi_popup(win, prefer_confirm=loi_huy_n >= 2)
+        if which_loi:
+            if which_loi == "huy":
+                loi_huy_n += 1
+                _log("Tắt popup Lỗi (Hủy) — overlay đang chặn Đăng nhập")
+            else:
+                loi_huy_n = 0
+                typed_once = False
+                _log("Popup Lỗi lặp lại — bấm Xác nhận để xóa phiên hết hạn")
+            time.sleep(0.4)
+            continue
 
         # 1 scan / vòng — không gọi looks_logged_in + page_ready + blank riêng.
         if last_progress <= 0 or (time.time() - last_progress) >= 2.0:
@@ -1478,7 +1529,24 @@ def _ui_login_in_chrome_loop(
         # Chỉ gõ user/pass một lần mỗi lượt (retry chỉ khi reset typed_once).
         if not typed_once:
             _log(f"Form sẵn sàng sau {now - t_loop0:.1f}s — chờ 2.5s ổn định rồi login…")
-            time.sleep(2.5)
+            stable_until = time.time() + 2.5
+            loi_during_wait = False
+            while time.time() < stable_until:
+                which_loi = _dismiss_loi_popup(win, prefer_confirm=loi_huy_n >= 2)
+                if which_loi:
+                    loi_during_wait = True
+                    if which_loi == "huy":
+                        loi_huy_n += 1
+                        _log("Tắt popup Lỗi (Hủy) — overlay đang chặn Đăng nhập")
+                    else:
+                        loi_huy_n = 0
+                        typed_once = False
+                        _log("Popup Lỗi lặp lại — bấm Xác nhận để xóa phiên hết hạn")
+                    break
+                time.sleep(0.2)
+            if loi_during_wait:
+                time.sleep(0.35)
+                continue
             st = _scan_pre_login(win, auto, username, max_depth=20)
             if st.get("has_1970") or st.get("has_cf") or not st.get("form_ready"):
                 continue
@@ -1503,6 +1571,18 @@ def _ui_login_in_chrome_loop(
             time.sleep(0.06)
 
         if not typed_once:
+            continue
+
+        which_loi = _dismiss_loi_popup(win, prefer_confirm=loi_huy_n >= 2)
+        if which_loi:
+            if which_loi == "huy":
+                loi_huy_n += 1
+                _log("Tắt popup Lỗi (Hủy) trước khi bấm Đăng nhập")
+            else:
+                loi_huy_n = 0
+                typed_once = False
+                _log("Popup Lỗi lặp lại — bấm Xác nhận để xóa phiên hết hạn")
+            time.sleep(0.35)
             continue
 
         clicked = _click_dang_nhap(win, auto)

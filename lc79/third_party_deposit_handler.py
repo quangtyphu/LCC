@@ -602,9 +602,8 @@ def receive_callback():
 	"""
 	data = request.json
 	# Hỗ trợ cả camelCase và snake_case
-	order_id = from_banking_game_deposit_order_id(
-		data.get("order_id") or data.get("orderId")
-	)
+	raw_order_id = data.get("order_id") or data.get("orderId")
+	order_id = from_banking_game_deposit_order_id(raw_order_id)
 	status = data.get("status")
 	transaction_id = data.get("transaction_id") or data.get("transactionId")
 	message = data.get("message", "")
@@ -642,7 +641,8 @@ def receive_callback():
 		}), 200
 
 	refresh_urls()
-	game = resolve_callback_game(order_id, username, transfer_content)
+	# Resolve theo raw (azp_/xoso66_/nap_) trước khi chỉ còn id local.
+	game = resolve_callback_game(raw_order_id, username, transfer_content)
 	if game == "xoso66":
 		fwd = _forward_callback_to_xoso66(data, order_id)
 		if fwd is not None:

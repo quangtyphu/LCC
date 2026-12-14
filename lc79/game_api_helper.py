@@ -27,6 +27,23 @@ NODE_SERVER_URL = "http://127.0.0.1:3000"
 _PROXY_CIRCUIT_OPEN: dict[str, dict | str] = {}
 _PROXY_CIRCUIT_LOCK = threading.Lock()
 
+# Cache auth (proxy, jwt, access_token, nickname) theo user trong thời gian ngắn.
+# get_user_auth() bị gọi ở ĐẦU mỗi lần gọi API game (GET /api/users/{username}) → đây là
+# endpoint CMS bị gọi nhiều nhất. Thông tin này gần như không đổi trong vài giây, nên cache
+# với TTL ngắn để giảm mạnh số request tới CMS. Hết hạn hoặc khi refresh/đổi proxy → đọc lại.
+_AUTH_CACHE: dict[str, tuple[float, tuple]] = {}
+_AUTH_CACHE_LOCK = threading.Lock()
+_AUTH_CACHE_TTL = 3.0
+
+
+def _invalidate_auth_cache(username: str | None = None) -> None:
+    """Xóa cache auth (một user hoặc toàn bộ). Gọi sau khi refresh JWT hoặc proxy đổi."""
+    with _AUTH_CACHE_LOCK:
+        if username is None:
+            _AUTH_CACHE.clear()
+        else:
+            _AUTH_CACHE.pop(username, None)
+
 # Sau khi circuit mở, chờ N giây rồi probe lại (và mỗi N giây nếu vẫn chết).
 CIRCUIT_REPROBE_SECONDS = 60
 _PROXY_PROBE_HOST = "wtx.tele68.com"
@@ -70,6 +87,8 @@ def _open_proxy_circuit(username: str, proxy_str: str | None) -> None:
             "opened_at": time.time(),
             "last_probe_at": 0.0,
         }
+    # Proxy vừa chết → lần đọc auth kế tiếp phải lấy mới (có thể DB đã đổi proxy).
+    _invalidate_auth_cache(username)
 
 
 def _probe_socks5_alive(proxy_str: str, timeout: float = _PROXY_PROBE_TIMEOUT) -> bool:
@@ -221,16 +240,23 @@ def build_proxies(proxy_str: str) -> dict | None:
         return None
 
 
-def get_user_auth(username: str) -> tuple | None:
+def get_user_auth(username: str, *, use_cache: bool = True) -> tuple | None:
     """
     Lấy thông tin auth từ DB local.
     
     Args:
         username: Username trong DB
+        use_cache: True → dùng cache TTL ngắn (mặc định). False → luôn gọi CMS mới
+                   (dùng sau khi refresh JWT / đổi proxy để chắc chắn lấy giá trị mới).
     
     Returns:
         (proxy_str, jwt, access_token, nickname) hoặc None nếu lỗi
     """
+    if use_cache:
+        with _AUTH_CACHE_LOCK:
+            ent = _AUTH_CACHE.get(username)
+            if ent and (time.time() - ent[0]) < _AUTH_CACHE_TTL:
+                return ent[1]
     try:
         resp = curl_requests.get(f"{NODE_SERVER_URL}/api/users/{username}", timeout=5)
         if resp.status_code != 200:
@@ -248,7 +274,10 @@ def get_user_auth(username: str) -> tuple | None:
         access_token = _normalize_secret(user.get("accessToken"))
         nickname = user.get("nickname", "")
 
-        return (proxy_str, jwt, access_token, nickname)
+        result = (proxy_str, jwt, access_token, nickname)
+        with _AUTH_CACHE_LOCK:
+            _AUTH_CACHE[username] = (time.time(), result)
+        return result
     
     except Exception:
         return None
@@ -329,7 +358,8 @@ def game_request_with_retry_ex(
 
     if not _credential_usable(jwt) or not _credential_usable(access_token):
         if refresh_jwt_and_token(username):
-            auth2 = get_user_auth(username)
+            _invalidate_auth_cache(username)
+            auth2 = get_user_auth(username, use_cache=False)
             if auth2:
                 proxy_str, jwt, access_token, _ = auth2
                 if _circuit_should_block(username, proxy_str):
@@ -423,8 +453,9 @@ def game_request_with_retry_ex(
     if resp.status_code in (401, 403):
 
         if refresh_jwt_and_token(username):
-            # Lấy lại token mới
-            auth2 = get_user_auth(username)
+            # Lấy lại token mới (ép đọc mới, bỏ cache vì token vừa đổi)
+            _invalidate_auth_cache(username)
+            auth2 = get_user_auth(username, use_cache=False)
             if auth2:
                 proxy2, jwt2, access_token2, _ = auth2
                 if _circuit_should_block(username, proxy2):

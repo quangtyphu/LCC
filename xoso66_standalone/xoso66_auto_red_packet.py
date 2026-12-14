@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
 """
-Tự động nhận lì xì — 21:00 giờ VN, 1 lần/ngày cho toàn bộ acc.
+Tự động nhận lì xì — giờ VN cấu hình, 1 lần/ngày.
 
-Gọi xoso66_red_packet.run_batch("all"). Mỗi acc vẫn tuân once_per_vn_day trong
-xoso66_red_packet (bỏ qua nếu đã nhận thành công hôm nay).
+Chỉ lấy acc status: Đang Chơi / Đủ ngày / Hết Tiền.
+Mỗi acc vẫn tuân once_per_vn_day trong xoso66_red_packet
+(bỏ qua nếu đã nhận thành công hôm nay).
 """
 
 from __future__ import annotations
@@ -14,6 +15,12 @@ import time
 from pathlib import Path
 from typing import Any
 
+from xoso66_accounts_db import (
+    STATUS_DANG_CHOI,
+    STATUS_DU_NGAY,
+    STATUS_HET_TIEN,
+    list_accounts_by_status,
+)
 from xoso66_config_util import load_config
 from xoso66_paths import cms_game_data_dir
 from xoso66_shutdown import stopping
@@ -21,6 +28,23 @@ from xoso66_time_util import now_vn, today_vn_str
 
 _RUN_LOCK = threading.Lock()
 _STATE_FILE = Path(cms_game_data_dir()) / "red_packet_daily_run_state.json"
+
+# Giống balance_reconcile — chỉ nick đang vận hành.
+_TARGET_STATUSES = (STATUS_DANG_CHOI, STATUS_DU_NGAY, STATUS_HET_TIEN)
+
+
+def list_target_account_ids() -> list[str]:
+    """Union id theo 3 status (không trùng)."""
+    seen: set[str] = set()
+    out: list[str] = []
+    for st in _TARGET_STATUSES:
+        for row in list_accounts_by_status(st):
+            aid = str(row.get("id") or "").strip()
+            if not aid or aid in seen:
+                continue
+            seen.add(aid)
+            out.append(aid)
+    return out
 
 
 def _cfg() -> dict[str, Any]:
@@ -97,7 +121,7 @@ def _due_for_daily_run() -> bool:
 
 
 def run_daily_red_packet_batch(*, reason: str = "scheduled") -> dict[str, Any] | None:
-    """Chạy all — trả None nếu đã chạy hôm nay hoặc đang busy."""
+    """Chạy batch theo 3 status — trả None nếu đã chạy hôm nay hoặc đang busy."""
     if not _RUN_LOCK.acquire(blocking=False):
         print("[AUTO-LIXI] Đang chạy batch khác — bỏ qua", flush=True)
         return None
@@ -107,12 +131,33 @@ def run_daily_red_packet_batch(*, reason: str = "scheduled") -> dict[str, Any] |
         _mark_batch_started()
         from xoso66_red_packet import run_batch
 
+        account_ids = list_target_account_ids()
+        statuses = " / ".join(_TARGET_STATUSES)
+        if not account_ids:
+            print(
+                f"[AUTO-LIXI] Không có nick nào status {statuses} — bỏ qua",
+                flush=True,
+            )
+            return {
+                "ok": True,
+                "total": 0,
+                "claimed_count": 0,
+                "total_amount": 0,
+                "skipped": "no_target_status",
+            }
+
         print(
-            f"[AUTO-LIXI] Bắt đầu batch all ({reason}) — "
-            f"song song {_parallel()} nick",
+            f"[AUTO-LIXI] Bắt đầu batch ({reason}) — "
+            f"{len(account_ids)} nick [{statuses}], "
+            f"song song {_parallel()}",
             flush=True,
         )
-        rep = run_batch("all", parallel=_parallel(), headless=True)
+        rep = run_batch(
+            "status-filter",
+            parallel=_parallel(),
+            headless=True,
+            account_ids=account_ids,
+        )
         claimed = int(rep.get("claimed_count") or 0)
         total = int(rep.get("total") or 0)
         amt = int(rep.get("total_amount") or 0)
@@ -134,9 +179,11 @@ def worker_auto_red_packet_loop(*, quiet: bool = False) -> None:
         return
     tick = _worker_tick_sec()
     if not quiet:
+        statuses = " / ".join(_TARGET_STATUSES)
         print(
             f"[AUTO-LIXI] Worker: {_schedule_hour():02d}:{_schedule_minute():02d} "
-            f"giờ VN, 1 lần/ngày, parallel {_parallel()}",
+            f"giờ VN, 1 lần/ngày, parallel {_parallel()}, "
+            f"status [{statuses}]",
             flush=True,
         )
     while not stopping():

@@ -366,7 +366,8 @@ def list_proxies_prioritized_from_lc79_db(db_path: str | Path | None = None) -> 
         raise FileNotFoundError(f"Không thấy DB LC79: {path}")
     active: list[str] = []
     other: list[str] = []
-    conn = sqlite3.connect(str(path))
+    conn = sqlite3.connect(str(path), timeout=30)
+    conn.execute("PRAGMA busy_timeout=5000")
     try:
         cur = conn.execute(
             """
@@ -404,7 +405,8 @@ def list_proxies_from_lc79_db(db_path: str | Path | None = None) -> list[str]:
     path = Path(db_path or DEFAULT_DB_PATH)
     if not path.is_file():
         raise FileNotFoundError(f"Không thấy DB LC79: {path}")
-    conn = sqlite3.connect(str(path))
+    conn = sqlite3.connect(str(path), timeout=30)
+    conn.execute("PRAGMA busy_timeout=5000")
     try:
         cur = conn.execute(
             """

@@ -1554,11 +1554,15 @@ def run_batch(
     parallel: int = BATCH_PARALLEL_DEFAULT,
     timings: RedPacketTimings | None = None,
     headless: bool = True,
+    account_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     from xoso66_accounts_db import init_db, username_for_log
 
     init_db()
-    account_ids = resolve_account_ids(target)
+    if account_ids is not None:
+        account_ids = [str(a).strip() for a in account_ids if str(a).strip()]
+    else:
+        account_ids = resolve_account_ids(target)
     if not account_ids:
         raise SystemExit(f"Khong tim thay tai khoan: {target!r}")
 

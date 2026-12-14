@@ -125,17 +125,46 @@ def test_phase_2695_exhausted_2695_not_fill_candidate():
     assert cand is None
 
 
-def test_phase_1005_skips_below_vip4_fill_candidate():
+def test_phase_1005_allows_below_vip4_fill_candidate_cap_895():
+    """VIP3 phase 1005: mở được; đủ số dư → connect (không ép play_min)."""
     cfg = _cfg(cap_vnd=1_005_000)
-    row = _row("lowvip", 900_000, balance=100_000, vip_level="VIP3")
+    row = _row("lowvip", 100_000, balance=100_000, vip_level="VIP3")
 
     with (
-        patch("xoso66_ws_pool.row_deposit_today_vnd", return_value=300_000.0),
+        patch("xoso66_ws_pool.row_deposit_today_vnd", return_value=0.0),
         patch("xoso66_proxy.is_proxy_dead", return_value=False),
         patch("xoso66_jackpot_picker.jackpot_meets_min", return_value=True),
         patch("xoso66_ws_pool.account_ws_deposit_busy", return_value=False),
     ):
-        assert _row_fill_candidate(row, cfg, exclude=set()) is None
+        assert _row_fill_candidate(row, cfg, exclude=set()) == ("lowvip", "connect")
+
+
+def test_phase_1005_sort_deposit_desc_then_bet_asc_balance_desc():
+    """Nạp↓; cùng nạp → cược↑; cùng nạp+cược → số dư↓."""
+    cfg = _cfg(cap_vnd=1_005_000)
+    rows = [
+        _row("same_dep_high_bet", 200_000, balance=5_000),
+        _row("same_dep_low_bet_high_bal", 50_000, balance=80_000),
+        _row("same_dep_low_bet_low_bal", 50_000, balance=10_000),
+        _row("higher_dep", 10_000, balance=1_000),
+    ]
+
+    def _dep(r):
+        return {
+            "same_dep_high_bet": 100_000.0,
+            "same_dep_low_bet_high_bal": 100_000.0,
+            "same_dep_low_bet_low_bal": 100_000.0,
+            "higher_dep": 200_000.0,
+        }[str(r.get("id"))]
+
+    with patch("xoso66_ws_pool.row_deposit_today_vnd", side_effect=_dep):
+        ordered = sort_rows_ws_fill_priority(rows, cfg)
+    assert [r["id"] for r in ordered] == [
+        "higher_dep",
+        "same_dep_low_bet_high_bal",
+        "same_dep_low_bet_low_bal",
+        "same_dep_high_bet",
+    ]
 
 
 def test_phase_2695_skips_below_vip4_fill_candidate():
@@ -181,6 +210,7 @@ def test_phase_2695_play_min_for_tier1_and_tier2():
 
 def test_phase_2695_deposit_amount_300k_for_tier1_and_tier2():
     cfg = _cfg(cap_vnd=2_695_000)
+    vip4 = {"vip_level": "VIP4"}
     with (
         patch("xoso66_auto_deposit.default_amount", return_value=100_000),
         patch(
@@ -191,6 +221,7 @@ def test_phase_2695_deposit_amount_300k_for_tier1_and_tier2():
             "xoso66_ws_pool.daily_bet_today_vnd",
             return_value=1_200_000.0,
         ),
+        patch("xoso66_ws_pool.get_account", return_value=vip4),
     ):
         assert deposit_amount_for_ws_account("climber", cfg) == 300_000
 
@@ -204,6 +235,7 @@ def test_phase_2695_deposit_amount_300k_for_tier1_and_tier2():
             "xoso66_ws_pool.daily_bet_today_vnd",
             return_value=940_000.0,
         ),
+        patch("xoso66_ws_pool.get_account", return_value=vip4),
     ):
         assert deposit_amount_for_ws_account("bbbuiii44", cfg) == 300_000
 
@@ -217,6 +249,7 @@ def test_phase_2695_deposit_amount_300k_for_tier1_and_tier2():
             "xoso66_ws_pool.daily_bet_today_vnd",
             return_value=400_000.0,
         ),
+        patch("xoso66_ws_pool.get_account", return_value=vip4),
     ):
         assert deposit_amount_for_ws_account("hundred", cfg) == 200_000
 
@@ -232,6 +265,10 @@ def test_phase_2695_deposit_amount_100k_when_already_play_min():
         patch(
             "xoso66_ws_pool.daily_bet_today_vnd",
             return_value=2_000_000.0,
+        ),
+        patch(
+            "xoso66_ws_pool.get_account",
+            return_value={"vip_level": "VIP4"},
         ),
     ):
         assert deposit_amount_for_ws_account("climber", cfg) == 100_000

@@ -5,7 +5,8 @@ import json, os
 DB_PATH = r"C:\Users\Quang\Documents\CMS\game_data.db"
 
 def get_db_connection():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.execute("PRAGMA busy_timeout=5000")
     conn.row_factory = sqlite3.Row
     return conn
 

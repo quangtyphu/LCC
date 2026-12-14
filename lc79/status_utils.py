@@ -7,7 +7,8 @@ DB_PATH = r"C:\Users\Quang\Documents\CMS\game_data.db"
 
 def _update_status_db(username: str, status: str) -> bool:
     try:
-        conn = sqlite3.connect(DB_PATH)
+        conn = sqlite3.connect(DB_PATH, timeout=30)
+        conn.execute("PRAGMA busy_timeout=5000")
         cursor = conn.cursor()
         cursor.execute(
             "UPDATE user_profiles SET status = ? WHERE username = ?",

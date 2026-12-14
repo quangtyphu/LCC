@@ -18,6 +18,7 @@ Luồng:
   Sau START (chưa chạy hôm nay): API top500 + CMS (chỉ Đang Chơi / Hết Tiền) → lọc/sort → V2, strategy=8
   Monitor: bỏ V2 user không còn Đang Chơi/Hết Tiền; khi mọi user còn lại gap > EXIT_GAP_MIN_VND
     → xóa V2, strategy=10; MAX outside theo config/TIME_WINDOWS; chờ ngày hôm sau mới chọn lại.
+    → quét acc Đang Chơi có số dư > WITHDRAW_THRESHOLD_MIN → queue rút (delay = cooldown rút hiện tại).
   Ngoài phiên V2: không ép strategy/MAX liên tục — chỉ dùng config/TIME_WINDOWS.
 """
 
@@ -530,6 +531,14 @@ def top_bet_daily_mode_monitor_tick() -> None:
                 f"MAX_ACTIVE_USERS_OUTSIDE_V2_V3 theo config/TIME_WINDOWS",
                 flush=True,
             )
+        from auto_withdraw_on_won_session import (
+            enqueue_playing_users_above_withdraw_threshold,
+        )
+
+        enqueue_playing_users_above_withdraw_threshold(
+            reason="top_bet_daily_exit_gap",
+            log_prefix="[TOP-BET-DAY]",
+        )
 
 
 def top_bet_daily_mode_limits_tick() -> None:

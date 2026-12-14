@@ -11,7 +11,8 @@ Config WEEKLY_BET_MODE:
   USER_COUNT: 0 = tối đa 10 user cược tuần thấp nhất trong nhóm; >0 = giới hạn tùy chỉnh
 
 Mỗi tick: nếu danh sách chọn đổi → cập nhật PRIORITY_USERS_V2 (log [CUOC-TUAN]).
-Khi mọi user trong PRIORITY_USERS_V2 có total_week > THRESHOLD → ENABLED=0, xóa V2.
+Khi mọi user trong PRIORITY_USERS_V2 có total_week > THRESHOLD → ENABLED=0, xóa V2;
+đồng thời quét acc Đang Chơi số dư > WITHDRAW_THRESHOLD_MIN → queue rút.
 
 API Node.js nên trả JSON dạng:
   { "data": [ { "username": "...", "status": "Đang Chơi"|"Hết Tiền", "total_week": 19000000 }, ... ] }
@@ -226,6 +227,14 @@ def weekly_bet_mode_tick() -> None:
                     f"[CUOC-TUAN] 🏁 Hoàn thành — mọi user V2 vượt {week_max:,}: {summary}. "
                     f"ENABLED=0, đã xóa PRIORITY_USERS_V2",
                     flush=True,
+                )
+                from auto_withdraw_on_won_session import (
+                    enqueue_playing_users_above_withdraw_threshold,
+                )
+
+                enqueue_playing_users_above_withdraw_threshold(
+                    reason="weekly_bet_mode_complete",
+                    log_prefix="[CUOC-TUAN]",
                 )
             else:
                 print("[CUOC-TUAN] ❌ Không lưu được config.json khi tắt chế độ", flush=True)

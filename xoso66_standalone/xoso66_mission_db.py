@@ -489,7 +489,7 @@ def upsert_mission_snapshot(
 def force_daily_done_bet_to_account_total(account_id: str) -> int:
     """
     (Legacy) Ghi local mission/accounts = accounts.daily_bet_total.
-    Không dùng sau hết poll — xem sync_account_daily_from_game_done_bet.
+    Auto-mission hết poll không còn hạ DB về done_bet game.
     """
     from xoso66_accounts_db import daily_bet_today_vnd, get_account
 
@@ -517,8 +517,8 @@ def force_daily_done_bet_to_account_total(account_id: str) -> int:
 
 def sync_account_daily_from_game_done_bet(account_id: str, done_bet: int) -> int:
     """
-    Hết poll: game done_bet < cược ngày DB → ghi accounts.daily_bet_total = done_bet game.
-    Đồng bộ luôn account_missions.daily_done_bet_money.
+    (Legacy) Ghi accounts.daily_bet_total = done_bet game + account_missions.
+    Auto-mission hết poll không còn gọi — giữ DB, chỉ báo Chưa đủ.
     """
     from xoso66_accounts_db import get_account
 

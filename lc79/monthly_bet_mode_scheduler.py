@@ -12,7 +12,8 @@ Config MONTHLY_BET_MODE:
   USER_COUNT: 0 = tối đa 10 user cược tháng thấp nhất trong nhóm; >0 = giới hạn tùy chỉnh
 
 Mỗi tick: nếu danh sách chọn đổi → cập nhật PRIORITY_USERS_V2 (log [CUOC-THANG]).
-Khi mọi user trong PRIORITY_USERS_V2 có total_month > THRESHOLD → ENABLED=0, xóa V2.
+Khi mọi user trong PRIORITY_USERS_V2 có total_month > THRESHOLD → ENABLED=0, xóa V2;
+đồng thời quét acc Đang Chơi số dư > WITHDRAW_THRESHOLD_MIN → queue rút.
 """
 
 from __future__ import annotations
@@ -270,6 +271,14 @@ def monthly_bet_mode_tick() -> None:
                     f"[CUOC-THANG] 🏁 Hoàn thành — mọi user V2 vượt {month_max:,}: {summary}. "
                     f"ENABLED=0, đã xóa PRIORITY_USERS_V2",
                     flush=True,
+                )
+                from auto_withdraw_on_won_session import (
+                    enqueue_playing_users_above_withdraw_threshold,
+                )
+
+                enqueue_playing_users_above_withdraw_threshold(
+                    reason="monthly_bet_mode_complete",
+                    log_prefix="[CUOC-THANG]",
                 )
             else:
                 print("[CUOC-THANG] ❌ Không lưu được config.json khi tắt chế độ", flush=True)

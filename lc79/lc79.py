@@ -18,9 +18,20 @@ try:
 except Exception:
     pass
 
-from shared.console_log import install_timed_print
+from shared.console_log import install_file_tee, install_timed_print
 
 install_timed_print()
+# Tee stdout/stderr → lc79/logs/lc79_YYYYMMDD.log
+# Tắt: LC79_LOG_TO_FILE=0  |  Đổi thư mục: LC79_LOG_DIR=...
+# Giữ: mặc định 7 ngày (LC79_LOG_KEEP_DAYS)
+install_file_tee(
+    log_dir=_LC79_DIR / "logs",
+    prefix="lc79",
+    keep_days=7,
+    env_enable="LC79_LOG_TO_FILE",
+    env_dir="LC79_LOG_DIR",
+    env_keep_days="LC79_LOG_KEEP_DAYS",
+)
 
 from flask import Flask, request, jsonify
 from flask_cors import CORS

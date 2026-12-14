@@ -12,7 +12,9 @@ import requests
 
 GameTarget = Literal["lc79", "xoso66", "unknown"]
 
-BANKING_GAME_DEPOSIT_ORDER_PREFIX = "nap_"
+# Prefix theo partner — tránh trùng external_id với AZP (LC79).
+BANKING_GAME_DEPOSIT_ORDER_PREFIX = "xoso66_"
+_BANKING_ORDER_PREFIXES = ("xoso66_", "azp_", "nap_")
 
 _NODE_DEFAULT = "http://127.0.0.1:3000"
 NODE_SERVER_URL = (
@@ -28,17 +30,32 @@ def to_banking_game_deposit_order_id(local_id: str | int) -> str:
     if not s:
         return s
     p = BANKING_GAME_DEPOSIT_ORDER_PREFIX
-    if s.lower().startswith(p.lower()):
+    lower = s.lower()
+    if lower.startswith(p.lower()):
         return s
+    for known in _BANKING_ORDER_PREFIXES:
+        if lower.startswith(known):
+            s = s[len(known) :].lstrip("_") or s
+            break
     return f"{p}{s}"
 
 
 def from_banking_game_deposit_order_id(banking_order_id: str | int) -> str:
     s = str(banking_order_id or "").strip()
-    p = BANKING_GAME_DEPOSIT_ORDER_PREFIX
-    if s.lower().startswith(p.lower()):
-        return s[len(p) :].lstrip("_") or s
+    lower = s.lower()
+    for known in _BANKING_ORDER_PREFIXES:
+        if lower.startswith(known):
+            return s[len(known) :].lstrip("_") or s
     return s
+
+
+def _prefix_game_hint(order_id: str | int) -> GameTarget | None:
+    sl = str(order_id or "").strip().lower()
+    if sl.startswith("azp_"):
+        return "lc79"
+    if sl.startswith("xoso66_"):
+        return "xoso66"
+    return None
 
 
 def _extract_order_from_api(js: dict) -> dict:
@@ -130,7 +147,12 @@ def resolve_callback_game(
     """
     Xác định đơn thuộc game nào.
     Handler :5000 chỉ forward khi chắc chắn là XOSO66; handler :5001 bỏ qua đơn LC79.
+    Ưu tiên prefix azp_/xoso66_; legacy nap_/id trần → tra DB.
     """
+    hinted = _prefix_game_hint(order_id)
+    if hinted:
+        return hinted
+
     local_id = from_banking_game_deposit_order_id(order_id)
     u = (username or "").strip().lower()
     lc79_row = get_lc79_order(local_id, transfer_content)

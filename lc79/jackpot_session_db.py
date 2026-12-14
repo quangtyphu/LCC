@@ -41,6 +41,7 @@ def _now_str() -> str:
 
 
 def ensure_schema(conn: sqlite3.Connection) -> None:
+    conn.execute("PRAGMA busy_timeout=5000")
     conn.execute(
         f"""
         CREATE TABLE IF NOT EXISTS {_TABLE} (

@@ -19,8 +19,8 @@ Luồng (mỗi acc / ngày VN):
   3. Chưa claim được: poll chỉ khi DB đủ mốc nhận nhưng done_bet site < mốc đó
      (161 hoặc cửa). Site đã đủ mốc (dù < DB) → không poll, không hạ DB.
      Trong lúc poll: không ghi đè accounts.daily_bet_total.
-  4. Hết poll mà site vẫn < mốc → ghi accounts.daily_bet_total = done_bet site
-     — không thử nhận lại. Acc chơi tiếp; đủ lại thì hẹn nhận thưởng lần nữa.
+  4. Hết poll mà site vẫn < mốc → giữ nguyên DB cược ngày; chỉ báo «Chưa đủ»
+     (done_bet site / mốc / DB). Không thử nhận lại. Acc chơi tiếp; đủ lại thì hẹn nhận.
   5. Claim chỉ khi chuyển status → «Đủ ngày» (đủ cap / ngắt WS):
        - mốc ~890k → nhận điểm danh (sign_list status=1);
        - nâng cap rồi chơi tới ~2690k → Đủ ngày lần nữa → nhận mini game (mission_list).
@@ -1214,10 +1214,9 @@ def _manual_claim_with_poll(
     withdraw_before: bool = True,
 ) -> dict[str, Any]:
     """
-    CMS nút Ck — poll done_bet 161 (giống worker) rồi hết poll thì hạ DB về done_bet game.
+    CMS nút Ck — poll done_bet 161 (giống worker); hết poll giữ DB, chỉ báo Chưa đủ.
     """
     from xoso66_daily_mission_check import needs_daily_161_bet_poll
-    from xoso66_mission_db import sync_account_daily_from_game_done_bet
 
     aid = str(account_id).strip()
     u = username_for_log(aid)
@@ -1290,16 +1289,12 @@ def _manual_claim_with_poll(
     if needs_daily_161_bet_poll(
         done_bet, daily_total, bet_target=bet_target, status=st_161
     ):
-        synced = sync_account_daily_from_game_done_bet(aid, done_bet)
-        force_synced = True
+        thieu = max(0, bet_target - done_bet)
         print(
-            f"[AUTO-MISSION] {u}: Ck hết poll — site chưa đủ mốc {bet_target:,}, "
-            f"DB cược ngày {daily_total:,} → done_bet game {synced:,} (không nhận lại)",
+            f"[AUTO-MISSION] {u}: Ck hết poll — Chưa đủ {thieu:,} "
+            f"(done_bet {done_bet:,} < mốc {bet_target:,}, DB {daily_total:,} giữ nguyên)",
             flush=True,
         )
-        result = dict(result)
-        result["daily_bet_total"] = synced
-        result["force_synced_done_bet"] = synced
     return _enrich_manual_claim_result(
         result,
         poll_attempts=poll_attempts,
@@ -1546,23 +1541,20 @@ def _try_finish_after_claims(
             return True
 
         if poll_count >= _poll_max_attempts():
-            from xoso66_mission_db import sync_account_daily_from_game_done_bet
-
-            synced = sync_account_daily_from_game_done_bet(aid, done_bet)
+            thieu = max(0, bet_target_161 - done_bet)
             print(
                 f"[AUTO-MISSION] {u}: hết {poll_count}/{_poll_max_attempts()} lần poll — "
-                f"site chưa đủ mốc {bet_target_161:,}, "
-                f"DB {daily_total:,} → done_bet {synced:,} "
-                f"(không nhận lại — chơi tiếp nếu thiếu)",
+                f"Chưa đủ {thieu:,} (done_bet {done_bet:,} < mốc {bet_target_161:,}, "
+                f"DB {daily_total:,} giữ nguyên)",
                 flush=True,
             )
             _mark_queue_done(
                 aid,
                 last_error=(
-                    f"hết poll 161 — DB → done_bet {synced:,} "
-                    f"(trước {daily_total:,}, mốc {bet_target_161:,})"
+                    f"Chưa đủ {thieu:,} sau {poll_count} poll "
+                    f"(done_bet={done_bet:,}, mốc={bet_target_161:,}, DB={daily_total:,})"
                 ),
-                claimed_cap_vnd=min(progress_cap, synced) if synced else progress_cap,
+                claimed_cap_vnd=progress_cap,
             )
             return True
 
@@ -1592,23 +1584,20 @@ def _try_finish_after_claims(
             return True
 
         if poll_count >= _poll_max_attempts():
-            from xoso66_mission_db import sync_account_daily_from_game_done_bet
-
-            synced = sync_account_daily_from_game_done_bet(aid, task_site_done)
             print(
                 f"[AUTO-MISSION] {u}: hết {poll_count}/{_poll_max_attempts()} lần poll cửa — "
-                f"site chưa đủ mốc, DB {daily_total:,} → done_bet cửa {synced:,} "
-                f"(không nhận lại — chơi tiếp nếu thiếu)"
+                f"Chưa đủ (site {task_site_done:,}, DB {daily_total:,} giữ nguyên)"
                 + (f" | {task_poll_detail}" if task_poll_detail else ""),
                 flush=True,
             )
             _mark_queue_done(
                 aid,
                 last_error=(
-                    f"hết poll cửa — DB → done_bet {synced:,} "
-                    f"(trước {daily_total:,})"
+                    f"Chưa đủ cửa sau {poll_count} poll "
+                    f"(site={task_site_done:,}, DB={daily_total:,})"
+                    + (f" | {task_poll_detail}" if task_poll_detail else "")
                 ),
-                claimed_cap_vnd=min(progress_cap, synced) if synced else progress_cap,
+                claimed_cap_vnd=progress_cap,
             )
             return True
 

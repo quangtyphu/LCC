@@ -8,7 +8,7 @@ import json
 import re
 import asyncio
 from datetime import datetime
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 # Fix encoding cho Windows console
@@ -754,22 +754,106 @@ def _mark_pending_ready(
     balance: int,
     reason: str = "balance_ready",
     amount_override: Optional[int] = None,
+    *,
+    added_at: Optional[float] = None,
+    next_retry_at: Optional[float] = None,
 ) -> Optional[int]:
     amount = amount_override if amount_override is not None else find_nearest_withdraw_amount(balance)
     if not amount:
         return None
-    pending_withdrawals[username] = {
+    entry: Dict[str, Any] = {
         "amount": amount,
         "target_total_bet": None,
-        "added_at": time.time(),
+        "added_at": time.time() if added_at is None else float(added_at),
         "status": "ready",
         "reason": reason,
         "last_balance": balance,
     }
+    if next_retry_at is not None:
+        entry["next_retry_at"] = float(next_retry_at)
+    pending_withdrawals[username] = entry
     # Luôn bật worker khi có pending để đảm bảo retry rút
     _ensure_pending_worker_running()
     _sync_state_to_file()
     return amount
+
+
+def enqueue_playing_users_above_withdraw_threshold(
+    *,
+    reason: str = "mode_exit_enough_bet",
+    log_prefix: str = "[AutoWithdraw]",
+) -> List[str]:
+    """
+    Khi mode thoát vì mọi acc đủ cược: quét user status Đang Chơi,
+    số dư > WITHDRAW_THRESHOLD_MIN → đưa vào withdraw queue.
+    Các lệnh cách nhau WITHDRAW_GLOBAL_COOLDOWN_SECONDS (delay rút hiện tại).
+    """
+    config = load_config()
+    try:
+        threshold = int(config.get("WITHDRAW_THRESHOLD_MIN", 300000) or 300000)
+    except (TypeError, ValueError):
+        threshold = 300000
+
+    try:
+        from get_active_accounts import get_active_accounts
+
+        accounts = get_active_accounts() or []
+    except Exception as e:
+        print(f"{log_prefix} ⚠️ Không lấy được acc Đang Chơi: {e}", flush=True)
+        return []
+
+    candidates: List[Tuple[str, int]] = []
+    for acc in accounts:
+        if not isinstance(acc, dict):
+            continue
+        username = str(acc.get("username") or "").strip()
+        if not username:
+            continue
+        try:
+            balance = int(float(acc.get("balance") or 0))
+        except (TypeError, ValueError):
+            balance = 0
+        if balance <= threshold:
+            continue
+        if not find_nearest_withdraw_amount(balance):
+            continue
+        if is_user_waiting_to_withdraw(username):
+            continue
+        if period_bet_mode_blocks_withdraw(username, config):
+            continue
+        candidates.append((username, balance))
+
+    candidates.sort(key=lambda item: item[1], reverse=True)
+
+    queued_names: List[str] = []
+    summary: List[str] = []
+    now = time.time()
+    delay = max(1, int(WITHDRAW_GLOBAL_COOLDOWN_SECONDS))
+    for i, (username, balance) in enumerate(candidates):
+        marked = _mark_pending_ready(
+            username,
+            balance,
+            reason=reason,
+            added_at=now + (i * 0.001),
+            next_retry_at=(now + i * delay) if i > 0 else None,
+        )
+        if not marked:
+            continue
+        queued_names.append(username)
+        summary.append(f"{username}(bal={balance:,})")
+
+    if summary:
+        print(
+            f"{log_prefix} 💸 Queue rút {len(summary)} acc Đang Chơi "
+            f"(>{threshold:,}, cách {delay}s/lệnh): {', '.join(summary)}",
+            flush=True,
+        )
+    else:
+        print(
+            f"{log_prefix} ℹ️ Không có acc Đang Chơi nào số dư > {threshold:,} để xếp rút",
+            flush=True,
+        )
+    return queued_names
 
 
 def _cancel_pending_withdrawal(username: str, reason: str = ""):
