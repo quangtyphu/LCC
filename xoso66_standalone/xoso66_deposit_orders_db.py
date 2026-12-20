@@ -330,6 +330,65 @@ _DEPOSIT_PENDING_STATUSES = frozenset({
     "Đã Nạp",
     "Đang Nạp",
 })
+DEPOSIT_PENDING_STATUSES = _DEPOSIT_PENDING_STATUSES
+
+
+def list_pending_deposit_orders(
+    *,
+    max_age_sec: int | None = None,
+    limit: int = 100,
+) -> list[dict[str, Any]]:
+    """Lệnh nạp chưa terminal — mới nhất trước. max_age_sec lọc theo order_placed_at_ms (fallback created)."""
+    import time
+    from datetime import datetime, timezone
+
+    init_deposit_orders_table()
+    lim = max(1, min(500, int(limit)))
+    now_ms = int(time.time() * 1000)
+    placeholders = ",".join("?" for _ in _DEPOSIT_PENDING_STATUSES)
+    with db_conn() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT id, account_id, username, amount, status, serial_no,
+                   order_placed_at_ms, da_nap_at_ms, created_at, updated_at
+            FROM deposit_orders
+            WHERE status IN ({placeholders})
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            [*_DEPOSIT_PENDING_STATUSES, lim * 3],
+        ).fetchall()
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        d = dict(row)
+        try:
+            placed = int(d.get("order_placed_at_ms") or 0)
+        except (TypeError, ValueError):
+            placed = 0
+        if placed <= 0:
+            created = str(d.get("created_at") or "").strip()
+            if created:
+                try:
+                    # ISO có/không Z
+                    ts = created.replace("Z", "+00:00")
+                    placed = int(
+                        datetime.fromisoformat(ts)
+                        .astimezone(timezone.utc)
+                        .timestamp()
+                        * 1000
+                    )
+                except ValueError:
+                    placed = 0
+        age_sec = max(0, (now_ms - placed) // 1000) if placed else 0
+        if max_age_sec is not None and int(max_age_sec) > 0:
+            if placed <= 0 or age_sec > int(max_age_sec):
+                continue
+        d["age_sec"] = age_sec
+        d["order_placed_at_ms"] = placed
+        out.append(d)
+        if len(out) >= lim:
+            break
+    return out
 DEPOSIT_SUCCESS_STATUS = "Thành Công"
 DEPOSIT_FAIL_STATUS = "Thất Bại"
 DEPOSIT_ORDER_TERMINAL_STATUSES = frozenset({

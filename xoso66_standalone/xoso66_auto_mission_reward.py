@@ -1762,12 +1762,14 @@ def _reschedule_poll(account_id: str, poll_count: int, reason: str) -> None:
         poll_count=nxt,
         last_error=reason,
     )
-    u = username_for_log(account_id)
-    print(
-        f"[AUTO-MISSION] {u}: poll {nxt}/{_poll_max_attempts()} sau "
-        f"{_poll_interval_sec():.0f}s — {reason}",
-        flush=True,
-    )
+    # Im poll 1..N-1; chỉ in lần cuối (vd 5/5).
+    if nxt >= _poll_max_attempts():
+        u = username_for_log(account_id)
+        print(
+            f"[AUTO-MISSION] {u}: poll {nxt}/{_poll_max_attempts()} sau "
+            f"{_poll_interval_sec():.0f}s — {reason}",
+            flush=True,
+        )
 
 
 def worker_auto_mission_reward_loop(*, quiet: bool = False) -> None:

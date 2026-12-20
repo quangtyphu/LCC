@@ -17,10 +17,8 @@ def _cfg(*, cap: int) -> dict:
         "auto_bet": {
             "daily_bet_cap_vnd": cap,
             "bet_step_vnd": 10_000,
-            "daily_bet_cap_deposit_raise_enabled": True,
-            "daily_bet_cap_deposit_raise_vnd": 1_005_000,
-            "daily_bet_cap_deposit_raise_min_deposit_vnd": 0,
-            "daily_bet_cap_raise_vnd": 2_695_000,
+            "daily_bet_cap_raise_1005k": 1_005_000,
+            "daily_bet_cap_raise_2695k": 2_695_000,
             "min_jackpot_vnd": 1,
         },
     }

@@ -804,12 +804,10 @@ function statusSortKey(status) {
   return STATUS_SORT_PRIORITY[s] ?? 99;
 }
 
-/** 161: Chưa nhận (st≠2) lên trên, Đã nhận (st=2) xuống dưới. */
-function daily161SortKey(row) {
-  const isToday = row.daily_161_is_today !== false;
-  const st = isToday ? row.daily_161_status : null;
-  if (st === 2) return 1; // Đã nhận
-  return 0; // Chưa nhận / Chưa đủ / chưa sync
+/** MINI GAME: Chưa điểm danh hôm nay lên trên, Đã điểm danh xuống dưới. */
+function miniGameSortKey(row) {
+  if (row.mini_claimed_today === true) return 1; // Đã điểm danh
+  return 0; // Chưa điểm danh
 }
 
 function sortAccountsForList(rows) {
@@ -819,8 +817,8 @@ function sortAccountsForList(rows) {
     if (pa !== pb) return pa - pb;
     const betDiff = dailyBetToday(b) - dailyBetToday(a);
     if (betDiff !== 0) return betDiff;
-    const d161 = daily161SortKey(a) - daily161SortKey(b);
-    if (d161 !== 0) return d161;
+    const dMini = miniGameSortKey(a) - miniGameSortKey(b);
+    if (dMini !== 0) return dMini;
     const balDiff = (Number(b.balance) || 0) - (Number(a.balance) || 0);
     if (balDiff !== 0) return balDiff;
     return String(a.username || "").localeCompare(String(b.username || ""), "vi");

@@ -963,26 +963,20 @@ def sync_exhausted_dang_choi_to_du_ngay(cfg: dict[str, Any]) -> list[str]:
 
 
 def deposit_raise_phase_ws_limit_vnd(cfg: dict[str, Any]) -> int:
-    """Ngưỡng hết room mốc 1.005tr (= deposit_raise_vnd - bet_step)."""
+    """Ngưỡng hết room mốc 1.005tr (= raise_1005k - bet_step)."""
     return max(
-        0, int(_daily_bet_cap_deposit_raise_target_vnd(cfg)) - int(bet_step_vnd(cfg))
+        0, int(_daily_bet_cap_raise_1005k_vnd(cfg)) - int(bet_step_vnd(cfg))
     )
 
 
 def row_finished_deposit_raise_phase(row: dict[str, Any], cfg: dict[str, Any]) -> bool:
-    """
-    Nick thuộc đám raise 1.005tr đã chơi xong mốc đó:
-    nạp ngày ≥ min_deposit và cược ngày ≥ 1.005tr - bet_step.
-    """
-    min_dep = float(_daily_bet_cap_deposit_raise_min_deposit_vnd(cfg))
-    if row_deposit_today_vnd(row) < min_dep:
-        return False
+    """Nick đã hết room mốc 1.005tr: cược ngày ≥ 1.005tr - bet_step."""
     return daily_bet_today_vnd(row) >= float(deposit_raise_phase_ws_limit_vnd(cfg))
 
 
 def force_du_ngay_finished_deposit_raise_cohort(cfg: dict[str, Any]) -> list[str]:
     """
-    Ép Đủ ngày + đóng WS đám nạp≥min đã hết room mốc 1.005tr.
+    Ép Đủ ngày + đóng WS đám đã hết room mốc 1.005tr.
 
     Gọi TRƯỚC khi raise cap → 2.695tr — nếu raise trước thì cap mới khiến
     nick ~1.000.000 vẫn còn room, kẹt Đang Chơi trong khi fill mở nick khác.
@@ -1012,6 +1006,54 @@ def force_du_ngay_finished_deposit_raise_cohort(cfg: dict[str, Any]) -> list[str
     extra = f"… +{len(done) - 8}" if len(done) > 8 else ""
     print(
         f"[WS-POOL] Ép Đủ ngày đám xong mốc 1005k trước raise 2695k: "
+        f"{len(done)} nick ({names}{extra})",
+        flush=True,
+    )
+    return done
+
+
+def full_cap_raise_phase_ws_limit_vnd(cfg: dict[str, Any]) -> int:
+    """Ngưỡng hết room mốc 2.695tr (= raise_vnd - bet_step)."""
+    return max(0, int(_daily_bet_cap_raise_2695k_vnd(cfg)) - int(bet_step_vnd(cfg)))
+
+
+def row_finished_full_cap_raise_phase(row: dict[str, Any], cfg: dict[str, Any]) -> bool:
+    """Nick đã hết room mốc 2.695tr: cược ngày ≥ raise_vnd - bet_step."""
+    return daily_bet_today_vnd(row) >= float(full_cap_raise_phase_ws_limit_vnd(cfg))
+
+
+def force_du_ngay_finished_full_cap_raise_cohort(cfg: dict[str, Any]) -> list[str]:
+    """
+    Ép Đủ ngày + đóng WS đám đã hết room mốc 2.695tr.
+
+    Gọi TRƯỚC khi raise cap → 6.895tr — tránh nick ~2.685.000 kẹt Đang Chơi
+    sau khi cap mới mở room.
+    """
+    status = ws_account_status(cfg)
+    seen: set[str] = set()
+    aids: list[str] = []
+    for row in list(list_accounts_by_status(status)) + list(
+        list_accounts_by_status(STATUS_HET_TIEN)
+    ):
+        aid = str(row.get("id") or "").strip()
+        if not aid or aid in seen:
+            continue
+        seen.add(aid)
+        st = str(row.get("status") or "").strip()
+        if st == STATUS_DU_NGAY:
+            continue
+        if not row_finished_full_cap_raise_phase(row, cfg):
+            continue
+        aids.append(aid)
+    if not aids:
+        return []
+    done = mark_daily_cap_status(aids, cfg)
+    if not done:
+        return []
+    names = ", ".join(username_for_log(a) for a in done[:8])
+    extra = f"… +{len(done) - 8}" if len(done) > 8 else ""
+    print(
+        f"[WS-POOL] Ép Đủ ngày đám xong mốc 2695k trước raise 6895k: "
         f"{len(done)} nick ({names}{extra})",
         flush=True,
     )
@@ -1453,7 +1495,7 @@ def _row_fill_candidate(
     # vẫn được nạp/mở (sort: >1005 → nạp<200k → còn lại). Hết room → exceeds ở trên.
     if account_ws_deposit_busy(aid, cfg):
         return None
-    # Đủ min_deposit (room 1005) / phase 2695 dưới play_min → nạp trước Đang Chơi.
+    # Thiếu A (play_force) → nạp trước Đang Chơi.
     if row_needs_deposit_raise_play_topup(row, cfg):
         try:
             from xoso66_bet_assign import _auto_bet_cfg, consolidate_skips_underfunded_ws
@@ -1571,7 +1613,7 @@ def _ws_fill_blocked_all_daily_cap(
         if account_deposit_in_flight(aid, cfg):
             has_other_blocker = True
             return
-        # Cap theo nick (deposit-raise phase: nick nạp thấp giữ mốc điểm danh).
+        # Cap theo nick (VIP<4 cứng mốc điểm danh khi global đã raise).
         if is_row_exhausted_daily_cap(
             row, daily_limit=float(daily_bet_ws_limit_for_row(row, cfg))
         ):
@@ -1586,12 +1628,40 @@ def _ws_fill_blocked_all_daily_cap(
     return bool(has_account and not has_cap_room and not has_other_blocker)
 
 
-def _daily_bet_cap_raise_target_vnd(cfg: dict[str, Any]) -> int:
-    """Mốc nâng khi hết acc còn room cap (Cửa 1 mini game ≈ 2_695_000)."""
+def _daily_bet_cap_raise_1005k_vnd(cfg: dict[str, Any]) -> int:
+    """Mốc raise ladder 1005k (mặc định 1_005_000)."""
     ab = cfg.get("auto_bet")
-    if isinstance(ab, dict) and ab.get("daily_bet_cap_raise_vnd") is not None:
-        return max(0, int(ab.get("daily_bet_cap_raise_vnd") or 2_695_000))
+    if isinstance(ab, dict) and ab.get("daily_bet_cap_raise_1005k") is not None:
+        try:
+            return max(0, int(ab.get("daily_bet_cap_raise_1005k") or 1_005_000))
+        except (TypeError, ValueError):
+            pass
+    return 1_005_000
+
+
+def _daily_bet_cap_raise_2695k_vnd(cfg: dict[str, Any]) -> int:
+    """Mốc raise ladder 2695k (mặc định 2_695_000)."""
+    ab = cfg.get("auto_bet")
+    if isinstance(ab, dict) and ab.get("daily_bet_cap_raise_2695k") is not None:
+        try:
+            return max(0, int(ab.get("daily_bet_cap_raise_2695k") or 2_695_000))
+        except (TypeError, ValueError):
+            pass
     return 2_695_000
+
+
+def _daily_bet_cap_raise_6895k_vnd(cfg: dict[str, Any]) -> int:
+    """
+    Mốc raise ladder 6895k (mặc định 6_895_000).
+    ≤0 = tắt bậc này. Master switch vẫn daily_bet_cap_raise_enabled.
+    """
+    ab = cfg.get("auto_bet")
+    if isinstance(ab, dict) and ab.get("daily_bet_cap_raise_6895k") is not None:
+        try:
+            return max(0, int(ab.get("daily_bet_cap_raise_6895k")))
+        except (TypeError, ValueError):
+            return 6_895_000
+    return 6_895_000
 
 
 def _daily_bet_cap_raise_enabled(cfg: dict[str, Any]) -> bool:
@@ -1607,63 +1677,115 @@ def _daily_bet_cap_raise_enabled(cfg: dict[str, Any]) -> bool:
     return bool(v)
 
 
-def _cfg_bool(ab: dict[str, Any], key: str, default: bool = False) -> bool:
-    v = ab.get(key)
-    if v is None:
-        return default
-    if isinstance(v, str):
-        return v.strip().lower() not in ("0", "false", "no", "off")
-    return bool(v)
+# Khi ĐỔI daily_bet_cap_vnd → ghi tong_nap_hien_tai theo band:
+#   ≤895k → không đụng
+#   895 < cap ≤ raise_1005k → tong_nap_moc_1005k
+#   raise_1005k < cap ≤ raise_2695k → tong_nap_moc_2695k
+#   cap > raise_2695k → tong_nap_moc_6895k
+# Runtime: cap≤895 → nạp thường; cap>895 → ép theo tong_nap_hien_tai.
+PLAY_FORCE_CAP_OFF_MAX_VND = 895_000
+TONG_NAP_MOC_1005K_DEFAULT_VND = 300_000
+TONG_NAP_MOC_2695K_DEFAULT_VND = 500_000
+TONG_NAP_MOC_6895K_DEFAULT_VND = 500_000
+
+_TONG_NAP_HIEN_TAI_PATH = ("auto_bet", "tong_nap_hien_tai")
 
 
-def _daily_bet_cap_deposit_raise_enabled(cfg: dict[str, Any]) -> bool:
-    ab = cfg.get("auto_bet")
-    if not isinstance(ab, dict):
-        return False
-    return _cfg_bool(ab, "daily_bet_cap_deposit_raise_enabled", False)
+def _ab_int(ab: dict[str, Any] | None, key: str, default: int) -> int:
+    if not isinstance(ab, dict) or ab.get(key) is None:
+        return int(default)
+    try:
+        return max(0, int(ab.get(key)))
+    except (TypeError, ValueError):
+        return int(default)
 
 
-def _daily_bet_cap_deposit_raise_target_vnd(cfg: dict[str, Any]) -> int:
-    ab = cfg.get("auto_bet")
-    if isinstance(ab, dict) and ab.get("daily_bet_cap_deposit_raise_vnd") is not None:
-        try:
-            return max(0, int(ab.get("daily_bet_cap_deposit_raise_vnd") or 1_005_000))
-        except (TypeError, ValueError):
-            pass
-    return 1_005_000
+def tong_nap_hien_tai(cfg: dict[str, Any]) -> int:
+    """Mốc nạp đang chạy (sticky — đổi tay được; sync khi đổi cap)."""
+    ab = cfg.get("auto_bet") if isinstance(cfg.get("auto_bet"), dict) else {}
+    return _ab_int(ab, "tong_nap_hien_tai", 0)
 
 
-def _daily_bet_cap_deposit_raise_min_deposit_vnd(cfg: dict[str, Any]) -> int:
-    ab = cfg.get("auto_bet")
-    if isinstance(ab, dict) and ab.get("daily_bet_cap_deposit_raise_min_deposit_vnd") is not None:
-        try:
-            return max(0, int(ab.get("daily_bet_cap_deposit_raise_min_deposit_vnd")))
-        except (TypeError, ValueError):
-            pass
-    return 300_000
+def tong_nap_moc_1005k_vnd(cfg: dict[str, Any]) -> int:
+    """Band 895 < cap ≤ raise_1005k."""
+    ab = cfg.get("auto_bet") if isinstance(cfg.get("auto_bet"), dict) else {}
+    return _ab_int(ab, "tong_nap_moc_1005k", TONG_NAP_MOC_1005K_DEFAULT_VND)
 
 
-def _daily_bet_cap_deposit_raise_play_min_deposit_vnd(cfg: dict[str, Any]) -> int:
+def tong_nap_moc_2695k_vnd(cfg: dict[str, Any]) -> int:
+    """Band raise_1005k < cap ≤ raise_2695k."""
+    ab = cfg.get("auto_bet") if isinstance(cfg.get("auto_bet"), dict) else {}
+    return _ab_int(ab, "tong_nap_moc_2695k", TONG_NAP_MOC_2695K_DEFAULT_VND)
+
+
+def tong_nap_moc_6895k_vnd(cfg: dict[str, Any]) -> int:
+    """Band cap > raise_2695k."""
+    ab = cfg.get("auto_bet") if isinstance(cfg.get("auto_bet"), dict) else {}
+    return _ab_int(ab, "tong_nap_moc_6895k", TONG_NAP_MOC_6895K_DEFAULT_VND)
+
+
+def tong_nap_hien_tai_target_for_cap(
+    cfg: dict[str, Any], cap_vnd: int
+) -> int | None:
     """
-    Sàn nạp ngày trước khi set Đang Chơi (mặc định 300k).
-    Nick đủ min_deposit (VD 200k) vẫn được room 1005k, nhưng phải nạp thêm
-    tới play_min rồi mới Đang Chơi.
+    Giá trị tong_nap_hien_tai nên ghi khi đổi cap. None = ≤895 → không đụng.
     """
-    ab = cfg.get("auto_bet")
-    if isinstance(ab, dict) and ab.get(
-        "daily_bet_cap_deposit_raise_play_min_deposit_vnd"
-    ) is not None:
-        try:
-            return max(
-                0,
-                int(
-                    ab.get("daily_bet_cap_deposit_raise_play_min_deposit_vnd")
-                    or 300_000
-                ),
-            )
-        except (TypeError, ValueError):
-            pass
-    return 300_000
+    cap = int(cap_vnd or 0)
+    if cap <= PLAY_FORCE_CAP_OFF_MAX_VND:
+        return None
+    t_1005 = _daily_bet_cap_raise_1005k_vnd(cfg)
+    t_2695 = _daily_bet_cap_raise_2695k_vnd(cfg)
+    if cap <= t_1005:
+        return tong_nap_moc_1005k_vnd(cfg)
+    if cap <= t_2695:
+        return tong_nap_moc_2695k_vnd(cfg)
+    return tong_nap_moc_6895k_vnd(cfg)
+
+
+def sync_tong_nap_hien_tai_after_cap_change(
+    ab: dict[str, Any],
+    cfg: dict[str, Any],
+    new_cap_vnd: int,
+) -> str | None:
+    """
+    Chỉ gọi khi vừa đổi daily_bet_cap_vnd.
+    Ghi tong_nap_hien_tai theo tong_nap_moc_* của band cap mới.
+    """
+    from xoso66_config_util import save_user_config_value
+
+    target = tong_nap_hien_tai_target_for_cap(cfg, new_cap_vnd)
+    if target is None:
+        return None
+    target = int(target)
+    try:
+        prev = int(ab.get("tong_nap_hien_tai") or 0)
+    except (TypeError, ValueError):
+        prev = 0
+    if prev == target:
+        ab["tong_nap_hien_tai"] = target
+        return None
+    if not save_user_config_value(_TONG_NAP_HIEN_TAI_PATH, target):
+        print(
+            f"[CONFIG] Không ghi được auto_bet.tong_nap_hien_tai={target:,}",
+            flush=True,
+        )
+        return None
+    ab["tong_nap_hien_tai"] = target
+    ab_cfg = cfg.get("auto_bet")
+    if isinstance(ab_cfg, dict) and ab_cfg is not ab:
+        ab_cfg["tong_nap_hien_tai"] = target
+    return f"tong_nap_hien_tai {prev:,} → {target:,}"
+
+
+def play_min_deposit_required_vnd(cfg: dict[str, Any]) -> int:
+    """
+    Sàn ép nạp runtime.
+    cap ≤895k → 0 (hết tiền nạp amount thường, có tiền thì chơi).
+    cap >895k → tong_nap_hien_tai.
+    """
+    if int(daily_bet_cap_vnd(cfg) or 0) <= PLAY_FORCE_CAP_OFF_MAX_VND:
+        return 0
+    return tong_nap_hien_tai(cfg)
 
 
 def _row_resolve_vip(row: dict[str, Any] | None) -> dict[str, Any]:
@@ -1697,31 +1819,17 @@ def row_needs_deposit_raise_play_topup(
     row: dict[str, Any], cfg: dict[str, Any]
 ) -> bool:
     """
-    Phase 1005k: VIP≥4 + nạp ngày < play_min → nạp bù trước Đang Chơi.
-      VIP<4 miễn (chỉ nạp amount thường khi thiếu số dư).
-    Phase 2695k: nạp bù đủ play_min 300k khi
-      (1) cược >1.005tr, hoặc (2) nạp ngày < min_deposit 200k.
-      VIP<4 miễn (phase này cũng không mở WS mới cho VIP<4).
+    Ép nạp trước Đang Chơi theo tong_nap_hien_tai.
+    play_force>0 + VIP≥4 + nạp ngày < play_force → cần nạp bù. VIP<4 miễn.
+    play_force sync theo tong_nap_moc_* khi đổi daily_bet_cap_vnd.
     """
-    if not _daily_bet_cap_deposit_raise_enabled(cfg):
-        return False
-    if not (is_deposit_raise_phase(cfg) or is_full_cap_raise_phase(cfg)):
+    play_min = float(play_min_deposit_required_vnd(cfg))
+    if play_min <= 0:
         return False
     row = _row_resolve_vip(row)
     if vip_level_number(row) < RAISE_PHASE_MIN_VIP_LEVEL:
         return False
-    play_min = float(_daily_bet_cap_deposit_raise_play_min_deposit_vnd(cfg))
-    if play_min <= 0:
-        return False
-    dep = row_deposit_today_vnd(row)
-    if is_full_cap_raise_phase(cfg):
-        if dep >= play_min:
-            return False
-        min_dep = float(_daily_bet_cap_deposit_raise_min_deposit_vnd(cfg))
-        # Ưu tiên 1 (>1005) hoặc ưu tiên 2 (nạp <200k).
-        return _row_daily_bet_above_deposit_raise(row, cfg) or dep < min_dep
-    # Phase 1005: VIP≥4 thiếu play_min → topup (kể cả đủ số dư / dưới min_deposit).
-    return dep < play_min
+    return row_deposit_today_vnd(row) < play_min
 
 
 def account_needs_deposit_raise_play_topup(
@@ -1735,26 +1843,18 @@ def account_needs_deposit_raise_play_topup(
 
 def is_deposit_raise_phase(cfg: dict[str, Any]) -> bool:
     """
-    Đang ở tầng raise trung gian: global cap đã > mốc điểm danh và ≤ deposit_raise_vnd.
-    Trong phase này chỉ nick nạp ngày ≥ min_deposit còn room tới global cap.
+    Đang ở tầng raise trung gian: global cap đã > mốc điểm danh và ≤ raise_1005k.
+    Trong phase này mọi nick (đủ VIP) dùng global cap.
     """
-    if not _daily_bet_cap_deposit_raise_enabled(cfg):
-        return False
     global_cap = daily_bet_cap_vnd(cfg)
     first = first_milestone_daily_bet_vnd(cfg)
-    target = _daily_bet_cap_deposit_raise_target_vnd(cfg)
+    target = _daily_bet_cap_raise_1005k_vnd(cfg)
     return first < global_cap <= target
 
 
 def is_full_cap_raise_phase(cfg: dict[str, Any]) -> bool:
-    """
-    Đã raise vượt mốc deposit_raise (thường 2.695tr).
-    Không bật deposit_raise: mọi cap > mốc điểm danh cũng coi là full-raise.
-    """
-    global_cap = daily_bet_cap_vnd(cfg)
-    if _daily_bet_cap_deposit_raise_enabled(cfg):
-        return global_cap > _daily_bet_cap_deposit_raise_target_vnd(cfg)
-    return global_cap > first_milestone_daily_bet_vnd(cfg)
+    """Đã raise vượt mốc deposit_raise (thường >1.005tr → phase 2695/6895)."""
+    return daily_bet_cap_vnd(cfg) > _daily_bet_cap_raise_1005k_vnd(cfg)
 
 
 # Phase 2695k: chỉ mở WS với nick DB vip_level >= VIP4.
@@ -1804,47 +1904,27 @@ def row_deposit_today_vnd(row: dict[str, Any]) -> float:
 def deposit_amount_for_ws_account(account_id: str, cfg: dict[str, Any]) -> int:
     """
     Số tiền nạp khi fill WS.
-    Phase 1005k: VIP≥4 + nạp < play_min → nạp đúng phần thiếu
-    (play_min − nạp_ngày), làm tròn lên bội amount_vnd. VIP<4 → amount mặc định.
-    Phase 2.695tr: VIP≥4 + (cược >1.005tr hoặc nạp <200k) mà chưa đủ play_min
-    → nạp đủ phần thiếu; còn lại amount mặc định.
-    Phase khác: luôn amount mặc định.
+    VIP≥4 thiếu sàn theo mốc cap (300k / 500k) → nạp đúng phần thiếu,
+    làm tròn lên bội amount_vnd. VIP<4 / không ép → amount mặc định.
     """
     from xoso66_auto_deposit import default_amount
 
     base = max(1, int(default_amount()))
+    play_min = int(play_min_deposit_required_vnd(cfg))
+    if play_min <= 0:
+        return base
+    if _vip_level_for_account_id(account_id) < RAISE_PHASE_MIN_VIP_LEVEL:
+        return base
     try:
         from xoso66_payment_history_db import deposit_today_vnd
 
         dep = float(deposit_today_vnd(account_id) or 0)
     except Exception:
         dep = 0.0
-    min_dep = int(_daily_bet_cap_deposit_raise_min_deposit_vnd(cfg))
-    play_min = int(_daily_bet_cap_deposit_raise_play_min_deposit_vnd(cfg))
-    vip = _vip_level_for_account_id(account_id)
-
-    if is_deposit_raise_phase(cfg):
-        if vip < RAISE_PHASE_MIN_VIP_LEVEL:
-            return base
-        if play_min > 0 and dep < float(play_min):
-            need = int(play_min - dep)
-            return max(base, ((need + base - 1) // base) * base)
+    if dep >= float(play_min):
         return base
-
-    if is_full_cap_raise_phase(cfg):
-        if vip < RAISE_PHASE_MIN_VIP_LEVEL:
-            return base
-        # Ưu tiên 1 (>1005) hoặc ưu tiên 2 (nạp <200k) → bù đủ play_min.
-        row = {"id": account_id}
-        need_topup = dep < float(play_min) and (
-            _row_daily_bet_above_deposit_raise(row, cfg) or dep < float(min_dep)
-        )
-        if need_topup:
-            need = int(play_min - dep)
-            return max(base, ((need + base - 1) // base) * base)
-        return base
-
-    return base
+    need = int(play_min - dep)
+    return max(base, ((need + base - 1) // base) * base)
 
 
 def row_daily_bet_cap_vnd(row: dict[str, Any], cfg: dict[str, Any]) -> int:
@@ -1858,19 +1938,7 @@ def row_daily_bet_cap_vnd(row: dict[str, Any], cfg: dict[str, Any]) -> int:
         and global_cap > milestone
     ):
         return milestone
-    if not is_deposit_raise_phase(cfg):
-        return global_cap
-    aid = str(row.get("id") or "").strip()
-    min_dep = _daily_bet_cap_deposit_raise_min_deposit_vnd(cfg)
-    try:
-        from xoso66_payment_history_db import deposit_today_vnd
-
-        dep = float(deposit_today_vnd(aid) or 0)
-    except Exception:
-        dep = 0.0
-    if dep >= float(min_dep):
-        return global_cap
-    return first_milestone_daily_bet_vnd(cfg)
+    return global_cap
 
 
 def daily_bet_ws_limit_for_row(row: dict[str, Any], cfg: dict[str, Any]) -> int:
@@ -1884,18 +1952,12 @@ def _has_deposit_qualified_ws_fill_candidate(
     exclude: set[str] | None = None,
 ) -> bool:
     """
-    True nếu còn ≥1 nick nạp hôm nay ≥ min_deposit có thể fill WS (connect/deposit).
-    Dùng cho tầng raise 2.695tr trong deposit-raise phase — thiếu nick này thì raise,
-    không cần chờ mọi nick chơi xong 1.005tr.
+    True nếu còn ≥1 nick có thể fill WS (connect/deposit).
+    Dùng khi thiếu nick trong deposit-raise phase — raise tiếp, không chờ hết 1.005tr.
     """
     ex = set(ws_slots_exclude_ids(cfg))
     if exclude:
         ex |= {str(x).strip() for x in exclude if str(x).strip()}
-    min_dep = float(_daily_bet_cap_deposit_raise_min_deposit_vnd(cfg))
-    try:
-        from xoso66_payment_history_db import deposit_today_vnd
-    except Exception:
-        return False
 
     seen: set[str] = set()
     for row in _pool_rows(cfg) + _pool_rows_ws_open_list(cfg):
@@ -1903,12 +1965,6 @@ def _has_deposit_qualified_ws_fill_candidate(
         if not aid or aid in ex or aid in seen:
             continue
         seen.add(aid)
-        try:
-            dep = float(deposit_today_vnd(aid) or 0)
-        except Exception:
-            dep = 0.0
-        if dep < min_dep:
-            continue
         if _row_fill_candidate(row, cfg, exclude=ex):
             return True
     return False
@@ -1920,14 +1976,12 @@ def _deposit_raise_qualified_room_exhausted(
     exclude: set[str] | None = None,
 ) -> bool:
     """
-    Phase 1005k: True khi không còn nick nạp≥min còn room cap (gồm đang WS).
+    Phase 1005k: True khi không còn nick (đủ VIP) còn room cap (gồm đang WS).
 
-    Không chờ nick nạp thấp (chỉ room 895k). Nick đang nạp → chưa exhausted.
-    Không có nick đạt min_deposit → True (thiếu nick phase 1005).
+    Nick đang nạp → chưa exhausted. Không có nick nào → True.
     """
     if not is_deposit_raise_phase(cfg):
         return False
-    min_dep = float(_daily_bet_cap_deposit_raise_min_deposit_vnd(cfg))
     ex: set[str] = set()
     if exclude:
         ex |= {str(x).strip() for x in exclude if str(x).strip()}
@@ -1947,8 +2001,6 @@ def _deposit_raise_qualified_room_exhausted(
             return None
         seen.add(aid)
         if not row_meets_raise_phase_min_vip(row, cfg):
-            return None
-        if row_deposit_today_vnd(row) < min_dep:
             return None
         has_qualified = True
         if account_deposit_in_flight(aid, cfg):
@@ -1970,6 +2022,9 @@ def _deposit_raise_qualified_room_exhausted(
 
 def _assign_strategy_phase_label(cfg: dict[str, Any]) -> str:
     if is_full_cap_raise_phase(cfg):
+        raise2 = _daily_bet_cap_raise_6895k_vnd(cfg)
+        if raise2 > 0 and daily_bet_cap_vnd(cfg) >= raise2:
+            return "phase 6895k"
         return "phase 2695k"
     if is_deposit_raise_phase(cfg):
         return "phase 1005k"
@@ -2078,15 +2133,15 @@ def _maybe_switch_assign_strategy_on_ws_fill_ok(
 def _full_cap_raise_jackpot_settings(cfg: dict[str, Any]) -> dict[str, int]:
     """
     Giá trị auto_bet ghi kèm khi raise lên 2.695tr.
-    Có thể override qua auto_bet.daily_bet_cap_raise_* .
+    min_jackpot / jackpot_side_step override qua daily_bet_cap_raise_*;
+    side_total_low cố định 100k.
     """
     ab = cfg.get("auto_bet") if isinstance(cfg.get("auto_bet"), dict) else {}
     defaults = {
         "min_jackpot_vnd": 4_000_000_000,
         "jackpot_side_step_vnd": 400_000_000,
-        "side_total_low_vnd": 100_000,
     }
-    out: dict[str, int] = {}
+    out: dict[str, int] = {"side_total_low_vnd": 100_000}
     for key, default in defaults.items():
         raw = ab.get(f"daily_bet_cap_raise_{key}", default)
         try:
@@ -2150,15 +2205,16 @@ def _maybe_auto_raise_daily_bet_cap_on_exhausted(
     Hết room cap (gồm nick đang WS):
 
     1) Trước raise (hết nick mốc hiện tại) → assign_strategy=2
-    2) Raise nếu còn tầng:
-       - deposit_raise + cur < 1.005tr → nâng 1.005tr
-       - raise_enabled + cur < 2.695tr → nâng 2.695tr + ngưỡng hũ
+    2) Raise nếu còn tầng (chỉ khi daily_bet_cap_raise_enabled):
+       - cur < 1.005tr → nâng 1.005tr
+       - cur < 2.695tr → nâng 2.695tr + ngưỡng hũ
+       - raise2>0 + cur < 6.895tr → nâng 6.895tr (không ghi jackpot)
     3) Sau raise:
        - còn room ở cap mới → assign_strategy=1
        - vẫn hết nick → giữ/ghi assign_strategy=2
     4) Không raise được (đã max / tắt) + vẫn hết nick → assign_strategy=2
 
-    Phase 1005k: chỉ cần hết room đám nạp≥min (không chờ nick nạp thấp hết 895k).
+    Phase 1005k: hết room nick đủ VIP là đủ để raise tiếp.
     """
     ab = cfg.get("auto_bet")
     if not isinstance(ab, dict):
@@ -2173,13 +2229,14 @@ def _maybe_auto_raise_daily_bet_cap_on_exhausted(
     except (TypeError, ValueError):
         cur = 0
 
-    dep_raise_on = _daily_bet_cap_deposit_raise_enabled(cfg)
-    dep_target = _daily_bet_cap_deposit_raise_target_vnd(cfg)
-    full_target = _daily_bet_cap_raise_target_vnd(cfg)
+    raise_on = _daily_bet_cap_raise_enabled(cfg)
+    t_1005 = _daily_bet_cap_raise_1005k_vnd(cfg)
+    t_2695 = _daily_bet_cap_raise_2695k_vnd(cfg)
+    t_6895 = _daily_bet_cap_raise_6895k_vnd(cfg)
 
     all_blocked = _ws_fill_blocked_all_daily_cap(cfg, exclude=None)
     qualified_done = _deposit_raise_qualified_room_exhausted(cfg, exclude=None)
-    # Phase 1005: hết nick nạp≥min là đủ. Phase khác: hết mọi nick còn room.
+    # Phase 1005: hết nick đủ VIP còn room. Phase khác: hết mọi nick còn room.
     if is_deposit_raise_phase(cfg):
         if not qualified_done:
             return False
@@ -2194,36 +2251,58 @@ def _maybe_auto_raise_daily_bet_cap_on_exhausted(
     did_raise = False
     gate_note = "hết nick còn room cap"
     if is_deposit_raise_phase(cfg) and qualified_done and not all_blocked:
-        gate_note = "hết nick nạp≥min phase 1005k"
+        gate_note = "hết nick phase 1005k"
 
-    # 2) Raise nếu còn tầng
-    if dep_raise_on and cur < dep_target:
-        if not save_user_config_value(("auto_bet", "daily_bet_cap_vnd"), dep_target):
+    # 2) Raise nếu còn tầng (một công tắc: daily_bet_cap_raise_enabled)
+    if raise_on and cur < t_1005:
+        if not save_user_config_value(("auto_bet", "daily_bet_cap_vnd"), t_1005):
             return False
-        ab["daily_bet_cap_vnd"] = dep_target
-        notes.append(f"daily_bet_cap_vnd {cur:,} → {dep_target:,} (deposit-raise)")
+        ab["daily_bet_cap_vnd"] = t_1005
+        notes.append(f"daily_bet_cap_vnd {cur:,} → {t_1005:,} (raise 1005k)")
+        pf = sync_tong_nap_hien_tai_after_cap_change(ab, cfg, t_1005)
+        if pf:
+            notes.append(pf)
         did_raise = True
         gate_note = "hết nick mốc điểm danh"
-    elif _daily_bet_cap_raise_enabled(cfg) and cur < full_target:
+    elif raise_on and cur < t_2695:
         # Ép Đủ ngày đám xong 1005k TRƯỚC khi nâng cap — tránh kẹt Đang Chơi.
         forced = force_du_ngay_finished_deposit_raise_cohort(cfg)
         if forced:
             notes.append(f"ép Đủ ngày {len(forced)} nick mốc 1005k")
-        if not save_user_config_value(("auto_bet", "daily_bet_cap_vnd"), full_target):
+        if not save_user_config_value(("auto_bet", "daily_bet_cap_vnd"), t_2695):
             return False
-        ab["daily_bet_cap_vnd"] = full_target
-        notes.append(f"daily_bet_cap_vnd {cur:,} → {full_target:,}")
+        ab["daily_bet_cap_vnd"] = t_2695
+        notes.append(f"daily_bet_cap_vnd {cur:,} → {t_2695:,} (raise 2695k)")
         notes.extend(_apply_full_cap_raise_side_effects(ab, cfg))
+        pf = sync_tong_nap_hien_tai_after_cap_change(ab, cfg, t_2695)
+        if pf:
+            notes.append(pf)
         did_raise = True
         gate_note = "hết nick phase 1005k"
-    elif cur >= full_target:
+    elif raise_on and t_6895 > 0 and cur < t_6895:
+        # Ép Đủ ngày đám xong 2695k TRƯỚC khi nâng → 6895 (không ghi jackpot).
+        forced = force_du_ngay_finished_full_cap_raise_cohort(cfg)
+        if forced:
+            notes.append(f"ép Đủ ngày {len(forced)} nick mốc 2695k")
+        if not save_user_config_value(("auto_bet", "daily_bet_cap_vnd"), t_6895):
+            return False
+        ab["daily_bet_cap_vnd"] = t_6895
+        notes.append(f"daily_bet_cap_vnd {cur:,} → {t_6895:,} (raise 6895k)")
+        pf = sync_tong_nap_hien_tai_after_cap_change(ab, cfg, t_6895)
+        if pf:
+            notes.append(pf)
+        did_raise = True
         gate_note = "hết nick phase 2695k"
-    elif dep_raise_on and cur >= dep_target:
+    elif t_6895 > 0 and cur >= t_6895:
+        gate_note = "hết nick phase 6895k"
+    elif cur >= t_2695:
+        gate_note = "hết nick phase 2695k"
+    elif cur >= t_1005:
         gate_note = "hết nick phase 1005k"
 
     # 3) Sau raise: còn room → 1; vẫn hết → 2
     if did_raise:
-        # Sau raise 1005: chỉ đếm nick nạp≥min. Sau raise 2695: mọi nick.
+        # Sau raise: kiểm tra còn room ở cap mới.
         if is_deposit_raise_phase(cfg):
             still_blocked = _deposit_raise_qualified_room_exhausted(
                 cfg, exclude=None
@@ -2409,7 +2488,7 @@ def plan_ws_slot_fill(
             cfg, task_n=task_n, picked=picked, need=need
         )
         if is_deposit_raise_phase(cfg):
-            # Pool đủ slot bằng nick nạp thấp, nhưng hết nick nạp≥min còn room
+            # Pool đủ slot nhưng hết nick phase 1005 còn room
             # → strategy 2 (+ raise 2695 nếu bật).
             _maybe_auto_raise_daily_bet_cap_on_exhausted(
                 cfg, exclude=ex, task_n=task_n
@@ -2795,6 +2874,13 @@ def _filter_ids_for_ws_deposit_schedule(
 ) -> list[str]:
     """Bỏ nick đang nạp / DB đã đủ min_balance (trừ khi còn thiếu play_min)."""
     try:
+        from xoso66_daily_bet_cap_reset import auto_deposit_waiting_daily_cap_reset
+
+        if auto_deposit_waiting_daily_cap_reset():
+            return []
+    except Exception:
+        pass
+    try:
         from xoso66_bet_assign import _auto_bet_cfg, consolidate_skips_underfunded_ws
 
         if consolidate_skips_underfunded_ws(_auto_bet_cfg(cfg)):
@@ -2841,6 +2927,17 @@ def schedule_fund_deposit_for_ws_shortage(
 
     if stopping():
         return
+    try:
+        from xoso66_daily_bet_cap_reset import (
+            auto_deposit_waiting_daily_cap_reset,
+            maybe_log_auto_deposit_hold,
+        )
+
+        if auto_deposit_waiting_daily_cap_reset():
+            maybe_log_auto_deposit_hold()
+            return
+    except Exception:
+        pass
     raw = [str(x).strip() for x in deposit_ids if str(x).strip()]
     ids = _filter_ids_for_ws_deposit_schedule(cfg, raw)
     if raw and len(ids) < len(raw):
@@ -3073,10 +3170,9 @@ def first_milestone_daily_bet_vnd(cfg: dict[str, Any]) -> int:
             v = max(0, int(reset.get("value_vnd") or 895_000))
         except (TypeError, ValueError):
             v = 895_000
-    if _daily_bet_cap_deposit_raise_enabled(cfg):
-        dep_t = _daily_bet_cap_deposit_raise_target_vnd(cfg)
-        if dep_t > 0 and v >= dep_t:
-            return 895_000
+    dep_t = _daily_bet_cap_raise_1005k_vnd(cfg)
+    if dep_t > 0 and v >= dep_t:
+        return 895_000
     return v
 
 
@@ -3600,36 +3696,26 @@ def _row_daily_bet_above_deposit_raise(
     Phase 2.695tr: nhóm này ưu tiên tiếp tục (nạp 100k / mở WS).
     """
     return daily_bet_today_vnd(r) > float(
-        _daily_bet_cap_deposit_raise_target_vnd(cfg)
+        _daily_bet_cap_raise_1005k_vnd(cfg)
     )
-
-
-def _row_already_past_deposit_milestone(r: dict[str, Any], cfg: dict[str, Any]) -> bool:
-    """Alias cũ — giữ cho chỗ gọi ngoài; ưu tiên fill dùng _row_daily_bet_above_deposit_raise."""
-    return row_finished_deposit_raise_phase(r, cfg)
 
 
 def _full_cap_raise_fill_tier(r: dict[str, Any], cfg: dict[str, Any]) -> int:
     """
-    Phase 2695 — tầng ưu tiên fill/nạp:
+    Phase >1005k — tầng ưu tiên fill/nạp:
       0 = cược ngày > 1.005tr
-      1 = nạp ngày < min_deposit (200k), sắp nạp↓
-      2 = còn lại (gồm đám đậu ~1tr nạp≥200k)
+      1 = còn lại
     """
     if _row_daily_bet_above_deposit_raise(r, cfg):
         return 0
-    min_dep = float(_daily_bet_cap_deposit_raise_min_deposit_vnd(cfg))
-    if row_deposit_today_vnd(r) < min_dep:
-        return 1
-    return 2
+    return 1
 
 
 def _sort_key_full_cap_raise_fill(r: dict[str, Any], cfg: dict[str, Any]) -> tuple:
     """
-    Phase 2.695tr:
-      Ưu tiên 1: cược >1.005tr — cược↓ rồi nạp↓ (thiếu 300k → nạp bù).
-      Ưu tiên 2: nạp <200k — nạp↓ (100k trước 0đ; thiếu 300k → nạp bù).
-      Còn lại xuống sau.
+    Phase >1005k:
+      Ưu tiên 1: cược >1.005tr — cược↓ rồi nạp↓.
+      Còn lại: cược↓, nạp↓, số dư↓.
     """
     tier = _full_cap_raise_fill_tier(r, cfg)
     dep = row_deposit_today_vnd(r)
@@ -3639,9 +3725,7 @@ def _sort_key_full_cap_raise_fill(r: dict[str, Any], cfg: dict[str, Any]) -> tup
     aid = str(r.get("id") or "")
     if tier == 0:
         return (0, -daily, -dep, -bal, user, aid)
-    if tier == 1:
-        return (1, -dep, -daily, -bal, user, aid)
-    return (2, -daily, -dep, -bal, user, aid)
+    return (1, -daily, -dep, -bal, user, aid)
 
 
 def sort_rows_ws_fill_priority(
@@ -3650,13 +3734,12 @@ def sort_rows_ws_fill_priority(
     """
     Bù slot WS / mở WS / nạp:
 
-    Phase 1.005tr: nạp ngày↓, cược ngày↑, số dư↓; VIP≥4 room 1005 + play_min 300k;
-      VIP<4 mở được nhưng cap cứng mốc điểm danh, không ép play_min.
-    Phase 2.695tr:
-      1) cược >1.005tr (thiếu 300k → nạp bù)
-      2) nạp <200k — nạp cao→thấp (thiếu 300k → nạp bù)
-      3) còn lại
-      Không hard-exclude nếu còn room 2695. VIP<4 không mở WS mới.
+    Phase 1.005tr: nạp ngày↓, cược ngày↑, số dư↓; VIP≥4 ép theo A nếu thiếu.
+      VIP<4 mở được nhưng cap cứng mốc điểm danh, không ép theo A.
+    Phase >1005k:
+      1) cược >1.005tr
+      2) còn lại
+      Không hard-exclude nếu còn room. VIP<4 không mở WS mới.
 
     Trước raise (mốc điểm danh) — game_worker.ws_fill_priority:
       ws_fill_priority=0: balance thấp→cao (mọi acc), bằng nhau cược ngày cao→thấp.
@@ -4873,21 +4956,16 @@ def _deposit_order(
 
     if is_full_cap_raise_phase(cfg):
         # t = (aid, daily, bal, dep)
-        milestone = float(_daily_bet_cap_deposit_raise_target_vnd(cfg))
-        min_dep = float(_daily_bet_cap_deposit_raise_min_deposit_vnd(cfg))
+        milestone = float(_daily_bet_cap_raise_1005k_vnd(cfg))
 
         def _tier(t: tuple[str, float, float, float]) -> int:
-            if t[1] > milestone:
-                return 0
-            if t[3] < min_dep:
-                return 1
-            return 2
+            return 0 if t[1] > milestone else 1
 
         rest.sort(
             key=lambda x: (
                 _tier(x),
-                -x[1] if _tier(x) != 1 else -x[3],
-                -x[3] if _tier(x) != 1 else -x[1],
+                -x[1],
+                -x[3],
                 -x[2],
                 x[0],
             )
@@ -5075,7 +5153,7 @@ def open_ws_after_deposit_confirmed(
     """
     Sau nạp Hoàn tất: set «Đang Chơi» + xếp mở WS (pending → worker spawn).
     Phiên mới việc4 thấy đã ∈ A thì không gửi mở lại.
-    Nick đủ min_deposit nhưng chưa đủ play_min → chưa Đang Chơi (chờ nạp phần thiếu),
+    Chưa đủ A (play_force) → chưa Đang Chơi (chờ nạp phần thiếu),
     trừ khi ignore_play_min=True (vừa nạp xong đúng phần thiếu, tránh kẹt do lag history).
     Hũ < min_jackpot → không Đang Chơi / không mở WS (resync khi hũ đủ).
     """
@@ -5128,7 +5206,7 @@ def open_ws_after_deposit_confirmed(
             flush=True,
         )
     if blocked_play_min:
-        play_min = _daily_bet_cap_deposit_raise_play_min_deposit_vnd(cfg)
+        play_min = play_min_deposit_required_vnd(cfg)
         names = ", ".join(username_for_log(a) for a in blocked_play_min[:8])
         extra = (
             f"… +{len(blocked_play_min) - 8}" if len(blocked_play_min) > 8 else ""
@@ -5177,6 +5255,17 @@ def fund_accounts_below_minimum(
     Nhiều nick trong cùng batch → tạo lệnh + poll Hoàn tất song song
     (không chờ nick trước xong mới nạp nick sau).
     """
+    try:
+        from xoso66_daily_bet_cap_reset import (
+            auto_deposit_waiting_daily_cap_reset,
+            maybe_log_auto_deposit_hold,
+        )
+
+        if auto_deposit_waiting_daily_cap_reset():
+            maybe_log_auto_deposit_hold()
+            return {"ok": False, "skipped": True, "reason": "waiting_daily_cap_reset"}
+    except Exception:
+        pass
     ad = cfg.get("auto_deposit")
     if not (isinstance(ad, dict) and ad.get("enabled")):
         min_bal = min_balance_for_ws(cfg)
@@ -5259,20 +5348,12 @@ def fund_accounts_below_minimum(
         amt = deposit_amount_for_ws_account(aid, cfg)
         dep_now = row_deposit_today_vnd({"id": aid})
         if needs_play_topup:
-            play_min = _daily_bet_cap_deposit_raise_play_min_deposit_vnd(cfg)
+            play_min = play_min_deposit_required_vnd(cfg)
             print(
                 f"[WS-POOL] Nạp {username_for_log(aid)}: {amt:,}đ "
                 f"(nạp ngày {dep_now:,.0f} → đủ play_min {play_min:,})",
                 flush=True,
             )
-        elif is_full_cap_raise_phase(cfg):
-            min_dep = _daily_bet_cap_deposit_raise_min_deposit_vnd(cfg)
-            if dep_now < float(min_dep):
-                print(
-                    f"[WS-POOL] Nạp {username_for_log(aid)}: {amt:,}đ "
-                    f"(nạp ngày {dep_now:,.0f} → đủ {min_dep:,})",
-                    flush=True,
-                )
         _wait_deposit_slot()
         rep = perform_deposit(aid, amt, verbose=True)
         if rep.get("ok"):

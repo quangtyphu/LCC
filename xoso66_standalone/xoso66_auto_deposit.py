@@ -370,6 +370,13 @@ def _lock_deposit_if_consecutive_failures(account_id: str) -> str | None:
 
 def can_create_deposit_order(account_id: str) -> bool:
     try:
+        from xoso66_daily_bet_cap_reset import auto_deposit_waiting_daily_cap_reset
+
+        if auto_deposit_waiting_daily_cap_reset():
+            return False
+    except Exception:
+        pass
+    try:
         from xoso66_bet_assign import consolidate_blocks_deposit
 
         if consolidate_blocks_deposit(account_id):
@@ -390,6 +397,17 @@ def deposit_order_block_reason(account_id: str) -> str | None:
     aid = str(account_id).strip()
     if not aid:
         return "account_id trống"
+    try:
+        from xoso66_daily_bet_cap_reset import (
+            auto_deposit_waiting_daily_cap_reset,
+            maybe_log_auto_deposit_hold,
+        )
+
+        if auto_deposit_waiting_daily_cap_reset():
+            maybe_log_auto_deposit_hold()
+            return "chờ daily_bet_cap_reset đổi cap ngày mới"
+    except Exception:
+        pass
     try:
         from xoso66_bet_assign import consolidate_blocks_deposit
 
@@ -424,6 +442,13 @@ def try_reserve_deposit(account_id: str) -> bool:
     aid = str(account_id).strip()
     if not aid:
         return False
+    try:
+        from xoso66_daily_bet_cap_reset import auto_deposit_waiting_daily_cap_reset
+
+        if auto_deposit_waiting_daily_cap_reset():
+            return False
+    except Exception:
+        pass
     if _lock_deposit_if_consecutive_failures(aid):
         return False
     with _deposit_reserved_lock:
@@ -526,6 +551,17 @@ def enqueue_deposit(account_id: str, reason: str = "") -> None:
     aid = str(account_id).strip()
     if not aid:
         return
+    try:
+        from xoso66_daily_bet_cap_reset import (
+            auto_deposit_waiting_daily_cap_reset,
+            maybe_log_auto_deposit_hold,
+        )
+
+        if auto_deposit_waiting_daily_cap_reset():
+            maybe_log_auto_deposit_hold()
+            return
+    except Exception:
+        pass
     with _enqueued_lock:
         if aid in _enqueued:
             return

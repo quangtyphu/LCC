@@ -541,6 +541,16 @@ def main() -> int:
     elif not quiet:
         print("[BALANCE-RECONCILE] TẮT (balance_reconcile.enabled=false)", flush=True)
 
+    ppc = cfg.get("payment_pending_check")
+    if not isinstance(ppc, dict) or ppc.get("enabled", True):
+        from xoso66_payment_pending_check import start_payment_pending_check_thread
+
+        ppc_t = start_payment_pending_check_thread(quiet=quiet)
+        if ppc_t is not None:
+            _track_thread(ppc_t)
+    elif not quiet:
+        print("[NẠP-RÚT] TẮT (payment_pending_check.enabled=false)", flush=True)
+
     arp = cfg.get("auto_red_packet")
     if isinstance(arp, dict) and arp.get("enabled"):
         from xoso66_auto_red_packet import start_auto_red_packet_thread

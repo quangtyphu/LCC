@@ -7,6 +7,8 @@ assign_strategy, và bật auto_bet.enabled (mặc định true dù đang false)
 Mặc định: 00:02 → cap 895000, min_jackpot 2 tỷ, jackpot_side_step 300tr,
 side_total_low 50k, max_bet_per_user 50k, assign_strategy 1. Trong ngày có
 thể nâng cap/ngưỡng hũ (vd raise 2.695tr); sau nửa đêm scheduler kéo về lại.
+
+Ép nạp play (300k/500k) không còn ghi config — cứng theo daily_bet_cap_vnd.
 """
 
 from __future__ import annotations
@@ -23,6 +25,8 @@ from xoso66_shutdown import stopping
 from xoso66_time_util import now_vn, today_vn_str
 
 _RUN_LOCK = threading.Lock()
+_HOLD_LOG_LOCK = threading.Lock()
+_HOLD_LOG_DAY = ""
 _STATE_FILE = Path(cms_game_data_dir()) / "daily_bet_cap_reset_state.json"
 _CAP_PATH = ("auto_bet", "daily_bet_cap_vnd")
 _MIN_JP_PATH = ("auto_bet", "min_jackpot_vnd")
@@ -102,6 +106,35 @@ def reset_ran_today_vn() -> bool:
     day = today_vn_str()
     st = _load_state()
     return str(st.get("vn_day") or "") == day and bool(st.get("reset_ran"))
+
+
+def auto_deposit_waiting_daily_cap_reset() -> bool:
+    """
+    True từ 00:00 VN đến khi daily_bet_cap_reset chạy xong hôm nay.
+    Sang ngày mới nạp ngày = 0, cap còn mốc hôm qua (thường cao, tong_nap_hien_tai lớn)
+    → chặn nạp đến khi cap được kéo về mốc reset.
+    Tắt nếu daily_bet_cap_reset.enabled=false.
+    """
+    if not daily_bet_cap_reset_enabled():
+        return False
+    return not reset_ran_today_vn()
+
+
+def maybe_log_auto_deposit_hold() -> None:
+    """In 1 lần/ngày khi đang chặn nạp chờ đổi cap."""
+    global _HOLD_LOG_DAY
+    if not auto_deposit_waiting_daily_cap_reset():
+        return
+    day = today_vn_str()
+    with _HOLD_LOG_LOCK:
+        if _HOLD_LOG_DAY == day:
+            return
+        _HOLD_LOG_DAY = day
+    print(
+        f"[AUTO-DEPOSIT] Tạm dừng nạp từ 00:00 đến khi đổi cap "
+        f"({_schedule_hour():02d}:{_schedule_minute():02d} VN / reset xong)",
+        flush=True,
+    )
 
 
 def _mark_reset_done(
@@ -201,6 +234,7 @@ def run_daily_bet_cap_reset(*, reason: str = "scheduled") -> bool:
                 f"max_bet_per_user/assign_strategy đã đúng mốc — đánh dấu đã reset ({reason})",
                 flush=True,
             )
+            print("[CAP-RESET] Đã đổi cap — auto nạp được phép chạy lại", flush=True)
             return True
         writes: list[tuple[tuple[str, ...], int, int | None]] = [
             (_CAP_PATH, cap, _auto_bet_int(ab_dict, "daily_bet_cap_vnd")),
@@ -230,6 +264,18 @@ def run_daily_bet_cap_reset(*, reason: str = "scheduled") -> bool:
                     print("[CAP-RESET] Không ghi được auto_bet.enabled=true", flush=True)
                     return False
                 changed.append("enabled false → true")
+        # Cap vừa đổi (hoặc đã đúng mốc nhưng A lệch) → kéo A theo B/C.
+        try:
+            from xoso66_ws_pool import sync_tong_nap_hien_tai_after_cap_change
+
+            ab_live = ab_dict if isinstance(ab_dict, dict) else {}
+            pf = sync_tong_nap_hien_tai_after_cap_change(
+                ab_live, load_config(), cap
+            )
+            if pf:
+                changed.append(pf)
+        except Exception as e:
+            print(f"[CAP-RESET] Sync tong_nap_hien_tai: {e}", flush=True)
         _mark_reset_done(
             cap,
             min_jackpot_vnd=min_jp,
@@ -243,6 +289,7 @@ def run_daily_bet_cap_reset(*, reason: str = "scheduled") -> bool:
                 f"[CAP-RESET] {', '.join(changed)} ({reason})",
                 flush=True,
             )
+        print("[CAP-RESET] Đã đổi cap — auto nạp được phép chạy lại", flush=True)
         return True
     except Exception as e:
         print(f"[CAP-RESET] Lỗi: {e}", flush=True)

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from datetime import datetime, timezone
 from typing import Any
 
@@ -343,6 +344,43 @@ def latest_unresolved_withdraw_submission(account_id: str) -> dict[str, Any] | N
             (aid,),
         ).fetchone()
     return dict(row) if row else None
+
+
+def list_unresolved_withdraw_submissions(
+    *,
+    max_age_sec: int | None = None,
+    limit: int = 100,
+) -> list[dict[str, Any]]:
+    """Mọi lệnh rút chưa resolve — mới nhất trước. max_age_sec=None = không lọc tuổi."""
+    init_payment_history_tables()
+    lim = max(1, min(500, int(limit)))
+    now_ms = int(time.time() * 1000)
+    min_ms = 0
+    if max_age_sec is not None and int(max_age_sec) > 0:
+        min_ms = now_ms - int(max_age_sec) * 1000
+    with db_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT account_id, amount, serial_no, submitted_at_ms, poll_count,
+                   payment_serial_no, created_at
+            FROM withdraw_submissions
+            WHERE resolved = 0
+              AND (? <= 0 OR submitted_at_ms >= ?)
+            ORDER BY submitted_at_ms DESC
+            LIMIT ?
+            """,
+            (min_ms, min_ms, lim),
+        ).fetchall()
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        d = dict(row)
+        try:
+            submitted = int(d.get("submitted_at_ms") or 0)
+        except (TypeError, ValueError):
+            submitted = 0
+        d["age_sec"] = max(0, (now_ms - submitted) // 1000) if submitted else 0
+        out.append(d)
+    return out
 
 
 def _open_withdraw_submission_row(

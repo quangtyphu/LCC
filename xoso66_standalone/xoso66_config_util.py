@@ -31,14 +31,17 @@ Chỉnh trong JSON:
   auto_bet.bet_step_vnd
   auto_bet.max_bet_per_user_vnd  (mỗi acc tối đa một lệnh; 0 = không giới hạn)
   auto_bet.daily_bet_cap_vnd  (895000 ≈ điểm danh; 2695000 ≈ Cửa 1 mini game — chỉ dừng cược/Đủ ngày; claim khi chuyển Đủ ngày, nâng cap không reclaim)
-  auto_bet.daily_bet_cap_raise_enabled  (hết nick / thiếu nick mở WS → strategy 2; true = thêm nâng 2695k + jackpot khi hết phase 1005k đám nạp≥min; sau raise còn room → strategy 1, vẫn hết → giữ 2)
-  auto_bet.daily_bet_cap_raise_vnd  (mốc nâng khi raise_enabled=true; mặc định 2695000; không đổi assign_strategy; phase 2695 mở WS chỉ nick DB vip_level ≥ VIP4)
-  auto_bet.daily_bet_cap_raise_min_jackpot_vnd / daily_bet_cap_raise_jackpot_side_step_vnd / daily_bet_cap_raise_side_total_low_vnd  (ghi kèm khi raise 2695k; mặc định 4 tỷ / 400tr / 100k)
-  auto_bet.daily_bet_cap_deposit_raise_enabled  (true = ưu tiên nâng cap lên deposit_raise_vnd trước raise 2695k; VIP≥4 nạp≥min được room 1005; VIP<4 mở được nhưng cap cứng mốc điểm danh)
-  auto_bet.daily_bet_cap_deposit_raise_vnd  (mốc trung gian; mặc định 1005000 — sort fill: nạp↓, cược↑, số dư↓; VIP≥4 play_min trước Đang Chơi)
-  auto_bet.daily_bet_cap_deposit_raise_min_deposit_vnd  (ngưỡng room 1005 cho VIP≥4; VD 0/200k)
-  auto_bet.daily_bet_cap_deposit_raise_play_min_deposit_vnd  (sàn nạp trước Đang Chơi cho VIP≥4 ở phase 1005; mặc định 300000 — VIP<4 miễn)
-  daily_bet_cap_reset  (00:02 VN → ghi daily_bet_cap_vnd, min_jackpot_vnd, jackpot_side_step_vnd, side_total_low_vnd, max_bet_per_user_vnd, assign_strategy, auto_bet.enabled)
+  auto_bet.daily_bet_cap_raise_enabled  (false = không auto-raise; true = ladder lần lượt 1005 → 2695 (+jackpot) → 6895; hết nick → strategy 2, sau raise còn room → 1)
+  auto_bet.daily_bet_cap_raise_1005k  (mốc ladder; mặc định 1005000 — phase 1005: VIP<4 mở được nhưng cap cứng điểm danh)
+  auto_bet.daily_bet_cap_raise_2695k  (mốc ladder; mặc định 2695000; phase ≥2695 chỉ VIP≥4; ghi kèm jackpot)
+  auto_bet.daily_bet_cap_raise_6895k  (mốc ladder; mặc định 6895000; 0 = tắt; không ghi lại jackpot; trước raise ép Đủ ngày cohort 2695)
+  auto_bet.daily_bet_cap_raise_min_jackpot_vnd / daily_bet_cap_raise_jackpot_side_step_vnd  (ghi kèm khi raise 2695k; mặc định 4 tỷ / 400tr; side_total_low cố định 100k)
+  daily_bet_cap_reset  (00:02 VN → ghi daily_bet_cap_vnd, min_jackpot_vnd, jackpot_side_step_vnd, side_total_low_vnd, max_bet_per_user_vnd, assign_strategy, auto_bet.enabled). Từ 00:00 đến khi reset xong: không auto nạp.
+  auto_bet.tong_nap_hien_tai  (mốc nạp đang chạy; VIP≥4 thiếu thì nạp bù; đổi tay được; sync khi đổi cap)
+  auto_bet.tong_nap_moc_1005k  (895 < cap ≤ raise_1005k → ghi play_force; mặc định 300000)
+  auto_bet.tong_nap_moc_2695k  (raise_1005k < cap ≤ raise_2695k → ghi play_force; mặc định 500000)
+  auto_bet.tong_nap_moc_6895k  (cap > raise_2695k → ghi play_force; mặc định 500000)
+  ≤895k: không ép play_force (nạp thường khi hết tiền); đổi cap ≤895 không đụng play_force.
   daily_bet_cap_reset.jackpot_side_step_vnd  (mặc định 300000000 — kéo về sau raise 2695k)
   daily_bet_cap_reset.max_bet_per_user_vnd  (mặc định 50000 — kéo auto_bet.max_bet_per_user_vnd về mốc này)
   daily_bet_cap_reset.assign_strategy  (mặc định 1 — kéo về sau khi trong ngày đã switch 2/3)
@@ -57,6 +60,10 @@ Chỉnh trong JSON:
   auto_mission_reward.hold_reward_above_min_balance  (0/1 — 1: số dư > min_withdraw_vnd thì bỏ rút + bỏ nhận thưởng; ≤ min vẫn nhận)
   auto_mission_reward.hold_reward_poll_max  (poll thứ N/20 chưa Hoàn tất → bật hold_reward_above_min_balance=1; mặc định 5)
   auto_mission_reward.withdraw_confirm_poll_max  (tổng poll rút 1→N; mặc định 20)
+  payment_pending_check.enabled  (true = định kỳ check nạp Đã Nạp + rút chưa xong; trống → im; bỏ Chờ bên thứ 3 / Đang Nạp)
+  payment_pending_check.interval_sec  (mặc định 300 = 5 phút)
+  payment_pending_check.max_age_sec  (bỏ lệnh quá cũ; mặc định 21600 = 6h)
+  payment_pending_check.poll_site  (true = gọi ls nạp/rút site để cập nhật DB)
 
 Proxy mặc định (acc không có proxy): sửa DEFAULT_PROXY bên dưới hoặc env XOSO66_DEFAULT_PROXY.
 """
@@ -174,14 +181,15 @@ USER_CONFIG_PATHS: tuple[tuple[str, ...], ...] = (
     ("auto_bet", "split_dump_at_player"),
     ("auto_bet", "daily_bet_cap_vnd"),
     ("auto_bet", "daily_bet_cap_raise_enabled"),
-    ("auto_bet", "daily_bet_cap_raise_vnd"),
+    ("auto_bet", "daily_bet_cap_raise_1005k"),
+    ("auto_bet", "daily_bet_cap_raise_2695k"),
+    ("auto_bet", "daily_bet_cap_raise_6895k"),
     ("auto_bet", "daily_bet_cap_raise_min_jackpot_vnd"),
     ("auto_bet", "daily_bet_cap_raise_jackpot_side_step_vnd"),
-    ("auto_bet", "daily_bet_cap_raise_side_total_low_vnd"),
-    ("auto_bet", "daily_bet_cap_deposit_raise_enabled"),
-    ("auto_bet", "daily_bet_cap_deposit_raise_vnd"),
-    ("auto_bet", "daily_bet_cap_deposit_raise_min_deposit_vnd"),
-    ("auto_bet", "daily_bet_cap_deposit_raise_play_min_deposit_vnd"),
+    ("auto_bet", "tong_nap_hien_tai"),
+    ("auto_bet", "tong_nap_moc_1005k"),
+    ("auto_bet", "tong_nap_moc_2695k"),
+    ("auto_bet", "tong_nap_moc_6895k"),
     ("daily_bet_cap_reset", "enabled"),
     ("daily_bet_cap_reset", "hour"),
     ("daily_bet_cap_reset", "minute"),
@@ -240,6 +248,11 @@ USER_CONFIG_PATHS: tuple[tuple[str, ...], ...] = (
     ("balance_reconcile", "parallel"),
     ("balance_reconcile", "telegram_enabled"),
     ("balance_reconcile", "min_drop_notify_vnd"),
+    ("payment_pending_check", "enabled"),
+    ("payment_pending_check", "interval_sec"),
+    ("payment_pending_check", "max_age_sec"),
+    ("payment_pending_check", "poll_site"),
+    ("payment_pending_check", "parallel"),
     ("game_domains", "default_base_url"),
     ("game_domains", "candidates"),
     ("game_domains", "auto_rotate_enabled"),
@@ -459,6 +472,14 @@ HARDCODED_CONFIG: dict[str, Any] = {
         "telegram_enabled": True,
         "min_drop_notify_vnd": 50_000,
     },
+    # Định kỳ check lệnh nạp/rút treo — trống thì im; có thì báo (+ poll site).
+    "payment_pending_check": {
+        "enabled": True,
+        "interval_sec": 300,
+        "max_age_sec": 21_600,
+        "poll_site": True,
+        "parallel": 4,
+    },
     "auto_bet": {
         "enabled": True,
         "verbose_log": True,
@@ -487,14 +508,15 @@ HARDCODED_CONFIG: dict[str, Any] = {
         "PRIORITY_USERS": [],
         "daily_bet_cap_vnd": 892_000,
         "daily_bet_cap_raise_enabled": True,
-        "daily_bet_cap_raise_vnd": 2_695_000,
+        "daily_bet_cap_raise_1005k": 1_005_000,
+        "daily_bet_cap_raise_2695k": 2_695_000,
+        "daily_bet_cap_raise_6895k": 6_895_000,
         "daily_bet_cap_raise_min_jackpot_vnd": 4_000_000_000,
         "daily_bet_cap_raise_jackpot_side_step_vnd": 400_000_000,
-        "daily_bet_cap_raise_side_total_low_vnd": 100_000,
-        "daily_bet_cap_deposit_raise_enabled": False,
-        "daily_bet_cap_deposit_raise_vnd": 1_005_000,
-        "daily_bet_cap_deposit_raise_min_deposit_vnd": 300_000,
-        "daily_bet_cap_deposit_raise_play_min_deposit_vnd": 300_000,
+        "tong_nap_hien_tai": 0,
+        "tong_nap_moc_1005k": 300_000,
+        "tong_nap_moc_2695k": 500_000,
+        "tong_nap_moc_6895k": 500_000,
         "check_balance": True,
         "assign_ws_pool_only": True,
         "assign_bets_enabled": True,
